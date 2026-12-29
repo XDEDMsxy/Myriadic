@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>新标签页</title>
+<style>
+  :root {
+    --text: #1f2430;
+    --sub: #7a8194;
+    --box: #ffffff;
+    --border: #e4e8f0;
+    --accent1: #4f8cff;
+    --accent2: #7b5cff;
+    --bg1: #eef3ff;
+    --bg2: #f6f0ff;
+    --shadow: 0 18px 50px rgba(79, 108, 255, .16);
+  }
+  /* 主题由 Python 按设置注入 data-theme=dark/light；
+     保留 prefers-color-scheme 作为直接打开静态文件时的兜底。 */
+  :root[data-theme="dark"] {
+    --text: #eef1f8;
+    --sub: #98a1b8;
+    --box: #20242f;
+    --border: #2e3444;
+    --bg1: #141722;
+    --bg2: #1c1728;
+    --shadow: 0 18px 50px rgba(0, 0, 0, .45);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]):not([data-theme="dark"]) {
+      --text: #eef1f8;
+      --sub: #98a1b8;
+      --box: #20242f;
+      --border: #2e3444;
+      --bg1: #141722;
+      --bg2: #1c1728;
+      --shadow: 0 18px 50px rgba(0, 0, 0, .45);
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(1100px 680px at 18% -12%, var(--bg1), transparent 60%),
+      radial-gradient(1000px 620px at 112% 112%, var(--bg2), transparent 55%),
+      var(--bg1);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 30px;
+    overflow: hidden;
+  }
+  .logo { display: flex; align-items: center; gap: 15px; user-select: none; }
+  .mark {
+    width: 54px; height: 54px; border-radius: 16px;
+    background: linear-gradient(135deg, var(--accent1), var(--accent2));
+    display: grid; place-items: center;
+    color: #fff; font-weight: 800; font-size: 29px;
+    box-shadow: 0 12px 28px rgba(99, 92, 255, .38);
+  }
+  .name {
+    font-size: 36px; font-weight: 800; letter-spacing: .5px;
+    background: linear-gradient(135deg, var(--accent1), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  form { width: min(620px, 86vw); }
+  .search {
+    display: flex; align-items: center; gap: 12px;
+    background: var(--box); border: 1px solid var(--border);
+    border-radius: 999px; padding: 16px 24px;
+    box-shadow: var(--shadow);
+    transition: border-color .2s, box-shadow .2s, transform .2s;
+  }
+  .search:focus-within {
+    border-color: var(--accent1);
+    box-shadow: 0 20px 54px rgba(79, 140, 255, .30);
+    transform: translateY(-1px);
+  }
+  .search svg { flex: none; width: 21px; height: 21px; stroke: var(--sub); }
+  .search input {
+    flex: 1; border: 0; outline: 0; background: transparent;
+    color: var(--text); font-size: 17px;
+  }
+  .search input::placeholder { color: var(--sub); }
+  .engines { display: flex; gap: 8px; justify-content: center; margin-top: 20px; }
+  .engines a {
+    font-size: 13px; color: var(--sub); text-decoration: none;
+    padding: 7px 18px; border-radius: 999px;
+    border: 1px solid transparent; transition: all .18s;
+  }
+  .engines a:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent1) 12%, transparent);
+  }
+  .engines a.active {
+    color: #fff;
+    background: linear-gradient(135deg, var(--accent1), var(--accent2));
+    box-shadow: 0 7px 18px rgba(99, 92, 255, .32);
+  }
+  .footer {
+    position: fixed; bottom: 22px;
+    font-size: 12px; color: var(--sub); letter-spacing: .3px;
+  }
+</style>
+</head>
+<body>
+  <div class="logo">
+    <div class="mark">M</div>
+    <div class="name">MyRiadic</div>
+  </div>
+
+  <form action="https://myriadic.local/search" method="get" autocomplete="off">
+    <div class="search">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7"></circle>
+        <path d="m20 20-3.2-3.2"></path>
+      </svg>
+      <input id="q" name="q" type="text" placeholder="搜索，或输入网址" autofocus>
+    </div>
+    <div class="engines">
+      <a href="https://myriadic.local/engine?name=Bing" data-engine="Bing">Bing</a>
+      <a href="https://myriadic.local/engine?name=Google" data-engine="Google">Google</a>
+      <a href="https://myriadic.local/engine?name=%E7%99%BE%E5%BA%A6" data-engine="百度">百度</a>
+    </div>
+  </form>
+
+  <div class="footer">MyRiadic __VERSION__ · 开发者 __DEVELOPER__ · Chromium 内核</div>
+
+  <script>
+    (function () {
+      var current = "__ENGINE__";
+      document.querySelectorAll(".engines a").forEach(function (a) {
+        if (a.dataset.engine === current) a.classList.add("active");
+      });
+      var input = document.getElementById("q");
+      if (input) { input.focus(); }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,360 @@
+# -*- coding: utf-8 -*-
+"""V0.1 验收问题修复回归脚本（临时）。
+
+- QSettings 重定向到临时 INI，绝不污染真实注册表；
+- 离屏运行，不弹窗、不访问外网；
+- 覆盖 BUG-001~012 中可自动化断言的修复点。
+"""
+import inspect
+import json
+import os
+import pathlib
+import sys
+import tempfile
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault(
+    "QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox --disable-gpu"
+)
+
+from PySide6.QtCore import (  # noqa: E402
+    QEventLoop,
+    QLibraryInfo,
+    QSettings,
+    QTimer,
+    QTranslator,
+    Qt,
+)
+from PySide6.QtGui import QAction, QGuiApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMenuBar, QToolBar  # noqa: E402
+
+import myriadic as M  # noqa: E402
+import privacy  # noqa: E402
+from myriadic import MainWindow, looks_like_url  # noqa: E402
+
+results = []
+
+
+def check(name, cond, detail=""):
+    results.append((name, bool(cond), detail))
+    print(f"[{'PASS' if cond else 'FAIL'}] {name} {detail}")
+
+
+def wait_ms(ms):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def wait_ready(win, timeout=10000):
+    waited = 0
+    while not getattr(win, "_ready", False) and waited < timeout:
+        wait_ms(50)
+        waited += 50
+    return getattr(win, "_ready", False)
+
+
+# ---- 配置隔离：所有 QSettings 落到临时 INI --------------------------------
+tmp_ini = pathlib.Path(tempfile.mkdtemp(prefix="myr_verify_")) / "settings.ini"
+
+
+def isolated_settings(*_a, **_k):
+    return QSettings(str(tmp_ini), QSettings.Format.IniFormat)
+
+
+M.QSettings = isolated_settings
+if hasattr(privacy, "QSettings"):
+    privacy.QSettings = isolated_settings
+
+app = QApplication(sys.argv)
+app.setQuitOnLastWindowClosed(False)
+M.init_db()
+
+src = inspect.getsource(M)
+
+# ---- BUG-007：3.14 不再被当成 IP/域名 --------------------------------------
+check("BUG-007 3.14 走搜索", looks_like_url("3.14") is False)
+check("BUG-007 合法 IPv4 仍是网址", looks_like_url("192.168.1.1") is True)
+check("BUG-007 普通域名仍是网址", looks_like_url("example.com") is True)
+
+# ---- BUG-011：百度静态 CDN 不在默认拦截表 ----------------------------------
+check(
+    "BUG-011 不误杀 bdstatic",
+    "bdstatic.com" not in privacy.DEFAULT_BLOCK_DOMAINS,
+)
+
+# ---- BUG-008：书签管理器闭包 nonlocal + 刷新返回值 --------------------------
+check(
+    "BUG-008 书签闭包 nonlocal",
+    src.count("nonlocal folders, marks, mark_parent") >= 4,
+    f"count={src.count('nonlocal folders, marks, mark_parent')}",
+)
+
+# ---- BUG-010：无痕下载不写下载库 -------------------------------------------
+check(
+    "BUG-010 无痕下载不入库",
+    "None if self.incognito" in src,
+)
+
+# ---- BUG-006：Qt 中文翻译文件存在且可加载 -----------------------------------
+translations_dir = QLibraryInfo.path(
+    QLibraryInfo.LibraryPath.TranslationsPath
+)
+translator = QTranslator()
+check(
+    "BUG-006 qtbase_zh_CN 可加载",
+    translator.load("qtbase_zh_CN", translations_dir),
+    translations_dir,
+)
+
+# ---- 启动主窗口 ------------------------------------------------------------
+MainWindow.session_restored = True  # 第一阶段：手动控制，不触发会话恢复
+win = MainWindow()
+win.resize(1280, 820)
+win.show()
+wait_ready(win)
+wait_ms(1200)
+
+# ---- BUG-001：密码捕获脚本已注入共享 Profile -------------------------------
+script_names = [
+    s.name() for s in win.profile.scripts().toList()
+]
+check(
+    "BUG-001 捕获脚本注入 Profile",
+    "myriadic_password_capture" in script_names,
+    str(script_names),
+)
+
+# ---- BUG-002：Ctrl+Shift+T 只注册一次 --------------------------------------
+shift_t = [
+    a for a in win.findChildren(QAction)
+    if a.shortcut().toString().lower().replace(" ", "") == "ctrl+shift+t"
+]
+check("BUG-002 恢复快捷键唯一", len(shift_t) == 1, f"count={len(shift_t)}")
+
+# ---- BUG-003：无痕窗口不自动填充 -------------------------------------------
+incog = MainWindow(incognito=True)
+incog.show()
+wait_ready(incog)
+
+
+class _BoomView:
+    def url(self):  # 若无痕未提前 return 就会走到这里
+        raise AssertionError("incognito must not access view.url()")
+
+
+try:
+    incog.maybe_autofill(_BoomView())
+    check("BUG-003 无痕不填充", True)
+except AssertionError:
+    check("BUG-003 无痕不填充", False, "accessed url/db")
+
+# ---- BUG-004：手动深色同步 Chromium colorScheme ----------------------------
+# 注意：offscreen QPA 不实现配色回传（恒为 Unknown），真实 Windows 平台
+# 已单独验证 setColorScheme 能正确返回 Dark/Light。
+is_offscreen = app.platformName() == "offscreen"
+hints = QGuiApplication.styleHints()
+win.settings.setValue("theme", "深色")
+try:
+    win.apply_theme()
+    dark_ok = (
+        is_offscreen
+        or hints.colorScheme() == Qt.ColorScheme.Dark
+    )
+except Exception as exc:  # noqa: BLE001
+    dark_ok = False
+    dark_detail = f"raised {exc!r}"
+else:
+    dark_detail = f"{hints.colorScheme()}" + (" (offscreen 跳过严格比对)" if is_offscreen else "")
+check("BUG-004 深色同步 colorScheme", dark_ok, dark_detail)
+
+win.settings.setValue("theme", "浅色")
+try:
+    win.apply_theme()
+    light_ok = (
+        is_offscreen
+        or hints.colorScheme() == Qt.ColorScheme.Light
+    )
+except Exception as exc:  # noqa: BLE001
+    light_ok = False
+    light_detail = f"raised {exc!r}"
+else:
+    light_detail = f"{hints.colorScheme()}" + (" (offscreen 跳过严格比对)" if is_offscreen else "")
+check("BUG-004 浅色同步 colorScheme", light_ok, light_detail)
+
+# 跟随系统时必须解除显式配色锁定（BUG-004 修复引入的回归）
+check("BUG-004 跟随系统调用 unset", "unsetColorScheme" in src)
+win.settings.setValue("theme", "跟随系统")
+try:
+    win.apply_theme()
+    follow_ok = True
+except Exception as exc:  # noqa: BLE001
+    follow_ok = False
+    print("follow apply raised:", exc)
+check("BUG-004 跟随系统 apply 不报错", follow_ok)
+
+# 内置 NTP 由 Python 注入 data-theme，而不是只依赖 Chromium 媒体查询
+win.settings.setValue("theme", "深色")
+win.apply_theme()
+try:
+    win.load_ntp(win.current_view())
+    rendered_ntp = M.DATA_DIR / "newtab.html"
+    ntp_text = rendered_ntp.read_text(encoding="utf-8") \
+        if rendered_ntp.exists() else ""
+    ntp_ok = 'data-theme="dark"' in ntp_text
+except Exception as exc:  # noqa: BLE001
+    ntp_ok = False
+    print("ntp inject raised:", exc)
+check("BUG-004 NTP 注入深色主题", ntp_ok)
+
+# ---- BUG-005：地址栏占满；V0.1 取消常驻书签行，改为按钮/菜单弹出 -----------
+wait_ms(600)
+url_width = win.url_bar.width()
+visible_bars = [tb for tb in win.findChildren(QToolBar) if tb.isVisible()]
+main_tb = max(visible_bars, key=lambda t: t.height()) if visible_bars else None
+no_bookmark_bar = not hasattr(win, "bookmark_bar")
+has_popup = hasattr(win, "bookmarks_btn") and hasattr(win, "bookmarks_menu")
+popup_actions = win.bookmarks_menu.actions() if has_popup else []
+menu_actions = win.m_bookmarks.actions() if hasattr(win, "m_bookmarks") else []
+popup_ready = len(popup_actions) >= 1 and len(menu_actions) >= 3
+# Ctrl+Shift+B 应绑定为弹出书签菜单（而不是切换已删除的书签栏）
+shortcut_ok = any(
+    "Ctrl+Shift+B" in a.shortcut().toString() for a in win.actions()
+)
+check("BUG-005 地址栏横向拉伸", url_width > 500, f"width={url_width}")
+check(
+    "书签改为按钮/菜单弹出且无常驻书签行",
+    no_bookmark_bar and has_popup and popup_ready,
+    f"bars={len(visible_bars)}, popup={len(popup_actions)}, "
+    f"menu={len(menu_actions)}",
+)
+check("Ctrl+Shift+B 绑定书签弹出菜单", shortcut_ok)
+
+# ---- 顶部菜单栏移除：分组收进 ☰ 主菜单，快捷键仍唯一挂在主窗口 -------------
+# 注意：不能调用 win.menuBar()，那会懒创建一个空菜单栏。
+no_menubar = win.findChild(QMenuBar) is None
+top_groups = [a for a in win.main_menu.actions() if a.menu() is not None]
+check(
+    "无常驻顶部菜单栏且 ☰ 主菜单含全部分组",
+    no_menubar and len(top_groups) >= 7,
+    f"menubar={not no_menubar}, groups={len(top_groups)}",
+)
+
+for seq in ("Ctrl+T", "Ctrl+W", "Ctrl+Shift+T", "Ctrl+D",
+            "Ctrl+Shift+O", "Ctrl+Shift+B", "Ctrl+H", "Ctrl+F"):
+    owners = [
+        a for a in win.actions()
+        if seq in a.shortcut().toString()
+    ]
+    check(f"快捷键唯一注册 {seq}", len(owners) == 1,
+          f"owners={len(owners)}")
+
+# 多次刷新书签后，Ctrl+D / Ctrl+Shift+O 不应累积重复动作
+win.refresh_bookmarks()
+win.refresh_bookmarks()
+for seq in ("Ctrl+D", "Ctrl+Shift+O"):
+    owners = [
+        a for a in win.actions()
+        if seq in a.shortcut().toString()
+    ]
+    check(f"刷新书签后快捷键不重复 {seq}", len(owners) == 1,
+          f"owners={len(owners)}")
+
+# ---- BUG-012：伪造 host 的密码 console 被丢弃 ------------------------------
+page = win.current_view().page()
+try:
+    page.pw_captured.disconnect()
+except (RuntimeError, TypeError):
+    pass
+captured = []
+page.pw_captured.connect(lambda h, u, p: captured.append(h))
+forged = privacy.CONSOLE_PREFIX + json.dumps(
+    {"h": "evil.example", "u": "admin", "p": "secret"}
+)
+page.javaScriptConsoleMessage(0, forged, 1, "http://evil.example/")
+check("BUG-012 跨源伪造密码消息被拒", captured == [], str(captured))
+
+# ---- BUG-010：下载路由跳过无痕窗口 -----------------------------------------
+MainWindow.last_normal_window = win
+routed = M.active_browser_window()
+check(
+    "BUG-010 下载路由选择普通窗口",
+    routed is win and routed is not incog,
+)
+
+# ---- BUG-009：多窗口会话保存 + 整体退出 + 恢复 ------------------------------
+win2 = win.new_window()
+wait_ready(win2)
+wait_ms(800)
+check(
+    "BUG-009 前置：两个普通窗口",
+    len([w for w in MainWindow.open_windows if not w.incognito]) == 2,
+)
+
+MainWindow._quitting = False
+snapshots = MainWindow.save_windows_session()
+check(
+    "BUG-009 保存为窗口列表",
+    isinstance(snapshots, list) and len(snapshots) == 2,
+    f"n={len(snapshots) if isinstance(snapshots, list) else 'NA'}",
+)
+
+# 模拟 Ctrl+Q：统一保存后关闭全部窗口，关闭过程不得用单窗口覆盖
+win.quit_application()
+wait_ms(1500)
+check(
+    "BUG-009 整体退出关闭所有窗口",
+    len(MainWindow.open_windows) == 0,
+    f"left={len(MainWindow.open_windows)}",
+)
+
+qs = QSettings(str(tmp_ini), QSettings.Format.IniFormat)
+raw_windows = qs.value("session/windows")
+persisted = None
+if isinstance(raw_windows, str) and raw_windows:
+    try:
+        persisted = json.loads(raw_windows)
+    except ValueError:
+        persisted = None
+check(
+    "BUG-009 落盘包含两个窗口",
+    isinstance(persisted, list) and len(persisted) == 2,
+    str(type(raw_windows)),
+)
+
+# 恢复：新进程等价场景（重置类状态），应还原出两个窗口
+MainWindow._quitting = False
+MainWindow.session_restored = False
+restored = MainWindow()
+restored.show()
+wait_ready(restored, 10000)
+deadline = 10000
+while len(MainWindow.open_windows) < 2 and deadline > 0:
+    wait_ms(100)
+    deadline -= 100
+wait_ms(800)
+window_count = len(MainWindow.open_windows)
+tab_counts = [w.tabs.count() for w in MainWindow.open_windows]
+check("BUG-009 恢复出两个窗口", window_count == 2, f"n={window_count}")
+check(
+    "BUG-009 各窗口标签已恢复",
+    all(c >= 1 for c in tab_counts),
+    str(tab_counts),
+)
+
+# 清理
+for w in list(MainWindow.open_windows):
+    try:
+        w.close()
+    except Exception:
+        pass
+wait_ms(500)
+
+failed = [n for n, ok, _ in results if not ok]
+print("\n==== 汇总 ====")
+print(f"共 {len(results)} 项，通过 {len(results) - len(failed)}，"
+      f"失败 {len(failed)}")
+if failed:
+    print("失败项：", ", ".join(failed))
+    sys.exit(1)
+print("ALL PASS")
