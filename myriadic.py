@@ -29,6 +29,7 @@ import json
 import sqlite3
 import datetime
 import urllib.parse
+from html import escape as html_escape
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -53,9 +54,11 @@ from PySide6.QtWebEngineCore import (
     QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineScript,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 import theme
 import privacy
+import updates
 
 try:  # Qt 6.2+
     from PySide6.QtWebEngineCore import QWebEngineDownloadRequest
@@ -64,8 +67,14 @@ except ImportError:  # pragma: no cover - 极旧版本兼容
 
 
 APP_NAME = "MyRiadic"
-APP_VERSION = "V0.1"
+APP_VERSION = "V0.2"
 APP_DEVELOPER = "Myriadic"
+# “关于”中展示的开发者联系邮箱
+CONTACT_EMAIL = "rylen.sun@outlook.com"
+# 单实例命名管道 / 本地服务名（同 Windows 用户会话内唯一）
+SINGLE_INSTANCE_KEY = "MyRiadic-SingleInstance"
+# 被用户选择“稍后提醒”的版本，自动检查不再重复弹窗
+UPDATE_DISMISSED_KEY = "update/dismissed_version"
 
 # 内置新标签页使用的虚拟域名：导航请求会被 Python 拦截，不产生真实网络访问
 NTP_HOST = "myriadic.local"
@@ -551,15 +560,21 @@ class MainWindow(QMainWindow):
     # 最近活动的普通窗口（下载路由用）；是否正在整体退出（避免关窗覆盖会话）
     last_normal_window: "MainWindow | None" = None
     _quitting: bool = False
+    # 本次进程是否已做过启动后的自动更新检查（任意普通窗口触发一次）
+    _update_checked_run: bool = False
 
     def __init__(self, incognito: bool = False, initial_url: str | None = None,
                  initial_urls: list[str] | None = None,
-                 initial_active: int = 0):
+                 initial_active: int = 0,
+                 startup_windows: list | None = None):
         super().__init__()
         self.incognito = incognito
         self.initial_url = initial_url
         self.initial_urls = initial_urls
         self.initial_active = initial_active
+        # main() 在显示窗口前完成“是否恢复上次会话”的询问后注入：
+        #   list（可为空）= 按该窗口快照启动；None = 走旧的自动恢复逻辑。
+        self.startup_windows = startup_windows
         MainWindow.open_windows.add(self)
         self.settings = QSettings(APP_NAME, APP_NAME)
         self.devtools_window: QMainWindow | None = None
@@ -611,7 +626,11 @@ class MainWindow(QMainWindow):
         self.refresh_bookmarks()
         self.refresh_completer()
 
-        # 启动标签：多标签快照 > 单个 URL（标签移出）> 无痕空白 > 会话恢复
+        # 真正的标签即将创建，移除首帧静态占位标签。
+        self._clear_startup_placeholder()
+
+        # 启动标签：多标签快照 > 单个 URL（标签移出）> 无痕空白 >
+        # main() 注入的会话决策 > 旧版自动会话恢复。
         if self.initial_urls:
             self._load_url_list(self.initial_urls, self.initial_active)
         elif self.initial_url is not None:
@@ -621,11 +640,20 @@ class MainWindow(QMainWindow):
                 self.create_tab(self.initial_url)
         elif self.incognito:
             self.create_tab()
+        elif self.startup_windows is not None:
+            # 用户已在启动询问中选择“恢复 / 不恢复”。
+            MainWindow.session_restored = True
+            self.load_windows_snapshots(self.startup_windows)
         elif not MainWindow.session_restored:
             MainWindow.session_restored = True
             self.restore_session()
         else:
             self.create_tab()
+
+        # 启动后静默检查一次新版本（仅首个普通窗口，每进程最多一次）。
+        if not self.incognito and not MainWindow._update_checked_run:
+            MainWindow._update_checked_run = True
+            QTimer.singleShot(1500, self.auto_check_updates)
 
     # ------------------------- 初始化 -------------------------------------
 
@@ -675,6 +703,24 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tabs)
         layout.addWidget(self.find_bar_placeholder())
         self.setCentralWidget(central)
+
+        # 启动占位标签：Chromium Profile 初始化与会话恢复延迟到首帧之后，
+        # 先放一个静态标签，避免窗口刚出现时标签栏/内容区全空、随后再突变，
+        # 看起来像“先闪出一个空窗口、又打开真正的浏览器窗口”。
+        self._startup_placeholder = QWidget()
+        self._startup_placeholder.setObjectName("startupPlaceholder")
+        self.tabs.addTab(self._startup_placeholder, "新标签页")
+
+    def _clear_startup_placeholder(self) -> None:
+        """移除首帧占位标签（在真正创建标签之前调用一次）。"""
+        placeholder = getattr(self, "_startup_placeholder", None)
+        if placeholder is None:
+            return
+        index = self.tabs.indexOf(placeholder)
+        if index >= 0:
+            self.tabs.removeTab(index)
+        placeholder.deleteLater()
+        self._startup_placeholder = None
 
     def find_bar_placeholder(self) -> QWidget:
         # 真正的查找栏在 _setup_find_bar 创建，这里先占位
@@ -881,6 +927,8 @@ class MainWindow(QMainWindow):
 
         # 帮助
         m_help = self.main_menu.addMenu("帮助(&A)")
+        self._add_action(m_help, "检查更新…", self.manual_check_updates)
+        m_help.addSeparator()
         self._add_action(m_help, "关于 MyRiadic", self.show_about)
 
     def _setup_shortcuts(self) -> None:
@@ -2624,17 +2672,140 @@ class MainWindow(QMainWindow):
             self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomLeft())
         )
 
-    def show_about(self) -> None:
-        QMessageBox.about(
-            self,
-            f"关于 {APP_NAME}",
+    @staticmethod
+    def about_html() -> str:
+        return (
             f"<h3>{APP_NAME} Browser</h3>"
             f"<p>版本：{APP_VERSION}</p>"
             f"<p>开发者：{APP_DEVELOPER}</p>"
+            f'<p>联系邮箱：<a href="mailto:{CONTACT_EMAIL}">'
+            f"{CONTACT_EMAIL}</a></p>"
             f"<p>基于 Python + PySide6 + Qt WebEngine（Chromium 内核），"
             f"与 Microsoft Edge 同属 Chromium 内核。</p>"
-            f"<p>数据保存在：<br>{DATA_DIR}</p>",
+            f"<p>数据保存在：<br>{DATA_DIR}</p>"
         )
+
+    def show_about(self) -> None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(f"关于 {APP_NAME}")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(self.about_html())
+        # 确保 mailto 链接可点击调用系统邮件客户端
+        for label in box.findChildren(QLabel):
+            label.setOpenExternalLinks(True)
+        box.exec()
+
+    # ------------------------- 版本更新检查 ---------------------------------
+
+    def auto_check_updates(self) -> None:
+        """启动后静默检查：无更新、失败或已选择“稍后”均不打扰。"""
+        self._start_update_check(manual=False)
+
+    def manual_check_updates(self) -> None:
+        """帮助菜单中的手动检查：任何结果都给明确反馈。"""
+        self._start_update_check(manual=True)
+
+    def _start_update_check(self, manual: bool) -> None:
+        if getattr(self, "_update_checker", None) is not None:
+            return
+        checker = updates.UpdateChecker(APP_VERSION, self)
+        self._update_checker = checker
+        if manual:
+            self.status.showMessage("正在检查更新…", 4000)
+        checker.finished.connect(
+            lambda info, c=checker: self._on_update_finished(info, manual, c)
+        )
+        checker.failed.connect(
+            lambda msg, c=checker: self._on_update_failed(msg, manual, c)
+        )
+        checker.start()
+
+    def _finish_update_checker(self, checker) -> None:
+        if getattr(self, "_update_checker", None) is checker:
+            self._update_checker = None
+        try:
+            checker.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _update_ui_alive(self) -> bool:
+        try:
+            return self in MainWindow.open_windows and self._ready
+        except RuntimeError:
+            return False
+
+    def _on_update_failed(self, message: str, manual: bool, checker) -> None:
+        self._finish_update_checker(checker)
+        if manual and self._update_ui_alive():
+            QMessageBox.warning(
+                self,
+                "检查更新",
+                f"暂时无法检查更新：{message}\n\n"
+                f"也可前往发布页手动查看：\n{updates.RELEASES_PAGE}",
+            )
+
+    def _on_update_finished(self, info: dict, manual: bool, checker) -> None:
+        self._finish_update_checker(checker)
+        if not self._update_ui_alive():
+            return
+
+        tag = str(info.get("tag") or "")
+        if not info.get("available"):
+            if manual:
+                QMessageBox.information(
+                    self, "检查更新",
+                    f"当前已是最新版本（{APP_VERSION}）。",
+                )
+            return
+
+        dismissed = str(self.settings.value(UPDATE_DISMISSED_KEY, "") or "")
+        if not manual and tag and tag == dismissed:
+            return
+
+        self._present_update_dialog(info, tag)
+
+    def _present_update_dialog(self, info: dict, tag: str) -> None:
+        title = str(info.get("name") or tag or "新版本")
+        notes = str(info.get("body") or "").strip()
+        if len(notes) > 800:
+            notes = notes[:800].rstrip() + "…"
+
+        text = (
+            f"<h3>发现新版本：{html_escape(title)}</h3>"
+            f"<p>当前版本：{APP_VERSION}</p>"
+        )
+        if notes:
+            text += (
+                "<p>更新说明：</p>"
+                "<pre style='white-space:pre-wrap;max-height:260px;'>"
+                f"{html_escape(notes)}</pre>"
+            )
+        text += "<p>是否前往下载页面？</p>"
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("发现新版本")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(text)
+        download_btn = box.addButton(
+            "前往下载", QMessageBox.ButtonRole.AcceptRole
+        )
+        download_btn.setObjectName("primaryButton")
+        later_btn = box.addButton(
+            "稍后提醒", QMessageBox.ButtonRole.RejectRole
+        )
+        for label in box.findChildren(QLabel):
+            label.setOpenExternalLinks(True)
+        box.exec()
+
+        if box.clickedButton() is download_btn:
+            url = info.get("html_url") or updates.RELEASES_PAGE
+            QDesktopServices.openUrl(QUrl(str(url)))
+        elif box.clickedButton() is later_btn and tag:
+            # 记录被推迟的版本，启动自动检查不再为同一版本弹窗；
+            # 手动“检查更新”仍会提示。
+            self.settings.setValue(UPDATE_DISMISSED_KEY, tag)
 
     # --------------------- 会话恢复 / 主题 / 关闭 --------------------------
 
@@ -2697,30 +2868,94 @@ class MainWindow(QMainWindow):
         settings.sync()
         return snapshots
 
-    def restore_session(self) -> None:
-        raw_windows = self.settings.value("session/windows")
-        windows = None
-        if isinstance(raw_windows, str) and raw_windows.strip():
+    @staticmethod
+    def parse_windows(raw) -> list:
+        """解析 session/windows 的 JSON 字符串为窗口快照列表。"""
+        if isinstance(raw, str) and raw.strip():
             try:
-                parsed = json.loads(raw_windows)
-                if isinstance(parsed, list):
-                    windows = parsed
+                parsed = json.loads(raw)
             except (ValueError, TypeError):
-                windows = None
+                return []
+            if isinstance(parsed, list):
+                return [w for w in parsed if isinstance(w, dict)]
+        return []
 
+    @staticmethod
+    def snapshot_has_web_page(snap) -> bool:
+        """该窗口快照中是否包含至少一个真实网页（而非内置新标签页）。"""
+        if not isinstance(snap, dict):
+            return False
+        for item in snap.get("urls") or []:
+            text = str(item)
+            if text == "ntp":
+                continue
+            qurl = QUrl(text)
+            if qurl.isValid() and qurl.scheme() in ("http", "https", "file"):
+                return True
+        return False
+
+    @classmethod
+    def peek_restorable_windows(cls, settings=None) -> list:
+        """返回值得询问“是否恢复”的已保存窗口快照。
+
+        仅当存在至少一个真实网页时才返回；只有内置新标签页（NTP）的
+        会话不询问，避免用户每次只留一个空白标签关闭后、下次启动都被
+        弹窗打扰。同时兼容旧版单窗口 ``session/urls`` 键。
+        """
+        if settings is None:
+            settings = QSettings(APP_NAME, APP_NAME)
+
+        windows = cls.parse_windows(settings.value("session/windows"))
+        if any(cls.snapshot_has_web_page(w) for w in windows):
+            return windows
+
+        saved = settings.value("session/urls", [])
+        if isinstance(saved, str):
+            saved = [saved]
+        if isinstance(saved, (list, tuple)) and saved:
+            try:
+                active = int(settings.value("session/active", 0) or 0)
+            except (TypeError, ValueError):
+                active = 0
+            snap = {"urls": [str(u) for u in saved], "active": active}
+            if cls.snapshot_has_web_page(snap):
+                return [snap]
+        return []
+
+    @staticmethod
+    def clear_saved_session(settings=None) -> None:
+        if settings is None:
+            settings = QSettings(APP_NAME, APP_NAME)
+        settings.remove("session/windows")
+        settings.remove("session/urls")
+        settings.remove("session/active")
+        settings.sync()
+
+    def load_windows_snapshots(self, windows) -> None:
+        """把窗口快照列表还原为当前窗口 + 若干独立窗口。"""
+        windows = [w for w in (windows or []) if isinstance(w, dict)]
+        if not windows:
+            self.create_tab()
+            return
+
+        first = windows[0]
+        if first.get("urls"):
+            self._load_url_list(first["urls"], first.get("active", 0))
+        else:
+            self.create_tab()
+
+        # 其余窗口逐个还原为独立窗口
+        for snap in windows[1:]:
+            if snap.get("urls"):
+                self.new_window(
+                    initial_urls=[str(u) for u in snap["urls"]],
+                    initial_active=snap.get("active", 0),
+                )
+
+    def restore_session(self) -> None:
+        windows = self.parse_windows(self.settings.value("session/windows"))
         if windows:
-            first = windows[0] if isinstance(windows[0], dict) else None
-            if first and first.get("urls"):
-                self._load_url_list(first["urls"], first.get("active", 0))
-            else:
-                self.create_tab()
-            # 其余窗口逐个还原为独立窗口
-            for snap in windows[1:]:
-                if isinstance(snap, dict) and snap.get("urls"):
-                    self.new_window(
-                        initial_urls=[str(u) for u in snap["urls"]],
-                        initial_active=snap.get("active", 0),
-                    )
+            self.load_windows_snapshots(windows)
             return
 
         # 兼容 V0.1 旧的单窗口会话键
@@ -2891,6 +3126,81 @@ class MainWindow(QMainWindow):
 # 入口
 # ---------------------------------------------------------------------------
 
+def acquire_single_instance():
+    """防止重复启动产生多个进程 / 窗口。
+
+    返回：
+      * ``False``：已有活动实例，当前进程应立即退出；
+      * ``QLocalServer``：本进程成为唯一实例的监听端（需保持引用）；
+      * ``None``：监听失败但不阻塞使用，按普通方式继续启动。
+    """
+    probe = QLocalSocket()
+    probe.connectToServer(SINGLE_INSTANCE_KEY)
+    if probe.waitForConnected(300):
+        # 通知已有实例把窗口提到前台，然后当前进程退出。
+        try:
+            probe.write(b"raise")
+            probe.flush()
+            probe.waitForBytesWritten(300)
+            probe.disconnectFromServer()
+        except (OSError, RuntimeError):
+            pass
+        return False
+
+    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    server = QLocalServer()
+    if server.listen(SINGLE_INSTANCE_KEY):
+        return server
+    return None
+
+
+def bring_existing_windows_to_front() -> None:
+    """第二个实例启动时，把已有窗口恢复并前置。"""
+    for win in list(MainWindow.open_windows):
+        if not isinstance(win, MainWindow) or win.incognito:
+            continue
+        try:
+            if win.isMinimized():
+                win.showNormal()
+            win.show()
+            win.raise_()
+            win.activateWindow()
+        except RuntimeError:
+            pass
+
+
+def prompt_restore_session(windows: list) -> bool:
+    """启动时询问是否恢复上次未关闭的标签页；返回用户是否选择恢复。"""
+    total_tabs = 0
+    for snap in windows:
+        try:
+            total_tabs += len(snap.get("urls") or [])
+        except AttributeError:
+            pass
+    window_count = len(windows)
+
+    if window_count > 1:
+        summary = (
+            f"上次关闭时打开了 {total_tabs} 个标签页，"
+            f"分布在 {window_count} 个窗口中。"
+        )
+    else:
+        summary = f"上次关闭时打开了 {total_tabs} 个标签页。"
+
+    box = QMessageBox()
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("恢复上次的标签页？")
+    box.setText(f"{summary}\n是否恢复这些页面？")
+    restore_btn = box.addButton(
+        "恢复", QMessageBox.ButtonRole.AcceptRole
+    )
+    restore_btn.setObjectName("primaryButton")
+    box.addButton("不恢复", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(restore_btn)
+    box.exec()
+    return box.clickedButton() is restore_btn
+
+
 def main() -> int:
     init_db()
     app = QApplication(sys.argv)
@@ -2909,7 +3219,29 @@ def main() -> int:
         app.installTranslator(translator)
     app._myriadic_translator = translator  # 保持引用防止被回收
 
-    window = MainWindow()
+    # 单实例：重复双击 / 安装后误启动两次时，只保留一个浏览器进程。
+    guard = acquire_single_instance()
+    if guard is False:
+        return 0
+    if guard is not None:
+        guard.newConnection.connect(bring_existing_windows_to_front)
+        app._myriadic_single_server = guard  # 保持引用防止被回收
+
+    # 在主窗口显示之前完成会话恢复询问，避免“先闪主窗、再弹询问框”。
+    settings = QSettings(APP_NAME, APP_NAME)
+    saved_windows = MainWindow.peek_restorable_windows(settings)
+    if saved_windows:
+        if prompt_restore_session(saved_windows):
+            startup_windows = saved_windows
+        else:
+            MainWindow.clear_saved_session(settings)
+            startup_windows = []
+    else:
+        # 没有需要询问的网页会话：直接打开一个干净的新标签页，
+        # 不自动还原仅含内置新标签页的旧会话。
+        startup_windows = []
+
+    window = MainWindow(startup_windows=startup_windows)
     window.show()
     return app.exec()
 

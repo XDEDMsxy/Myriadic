@@ -1,6 +1,6 @@
 # MyRiadic Browser
 
-**版本：V0.1　|　开发者：Myriadic**
+**版本：V0.2　|　开发者：Myriadic**
 
 一个用 Python 写的多标签桌面浏览器，基于 **PySide6 + Qt WebEngine**
 （Chromium 内核，与新版 Microsoft Edge 同属 Chromium 内核家族）。
@@ -14,7 +14,8 @@
 - 多标签页：新建 / 关闭 / 拖动排序 / 标题与网站图标同步
 - 标签右键菜单：重新加载、复制链接、关闭其他 / 右侧标签、
   **在新窗口打开标签**、重开已关闭标签
-- `Ctrl+Shift+T` 恢复最近关闭的标签；启动时自动恢复上次会话与当前标签
+- `Ctrl+Shift+T` 恢复最近关闭的标签；上次仍开着网页时，启动会**询问是否恢复**
+  上次的标签页 / 窗口（仅停留在新标签页时不打扰）
 - **多窗口**（`Ctrl+N`）与**无痕窗口**（`Ctrl+Shift+N`，独立内存配置，
   不写历史 / Cookie / 会话）
 - 地址栏：自动识别网址或搜索词，历史与书签补全
@@ -43,6 +44,10 @@
 
 - 无常驻顶部菜单栏，文件 / 编辑 / 查看 / 历史 / 书签 / 设置 / 帮助等分组
   统一收进右上角 **☰ 主菜单**，常用快捷键保持不变
+- **单实例运行**：重复启动时自动聚焦已有窗口，不再开出第二个进程；
+  启动首帧使用占位标签，避免“先闪一个空窗口再加载”的跳变
+- 启动后自动检查 GitHub Releases 新版本（可在 ☰→帮助→「检查更新」手动检查），
+  发现新版时提示并可前往下载；检查失败 / 无新版时静默
 - 浅色 / **深色主题**，可跟随系统切换
 - 页内查找（`Ctrl+F`）、页面缩放、全屏、开发者工具（`F12`）
 - 导出 PDF、清除 Cookie 与缓存
@@ -128,7 +133,7 @@ pyinstaller --noconfirm --clean --windowed --name MyRiadic ^
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
    ```
 
-3. 产物：`installer\MyRiadic_V0.1_Setup.exe`
+3. 产物：`installer\MyRiadic_V0.2_Setup.exe`
    （含开始菜单、可选桌面快捷方式与卸载程序，发布者为 Myriadic）
 
 ## 源码结构
@@ -142,7 +147,7 @@ MyRiadic/
 ├── requirements.txt
 ├── make_icon.py           # 生成应用图标
 ├── make_chinese_isl.py    # 生成简体中文安装语言包
-├── version_info.txt       # exe 版本资源（V0.1 / Myriadic）
+├── version_info.txt       # exe 版本资源（V0.2 / Myriadic）
 ├── installer.iss          # Inno Setup 安装包脚本
 ├── build.bat              # 一键打包脚本
 ├── docs/

@@ -30,6 +30,7 @@ from PySide6.QtWidgets import QApplication, QMenuBar, QToolBar  # noqa: E402
 
 import myriadic as M  # noqa: E402
 import privacy  # noqa: E402
+import updates  # noqa: E402
 from myriadic import MainWindow, looks_like_url  # noqa: E402
 
 results = []
@@ -69,6 +70,9 @@ if hasattr(privacy, "QSettings"):
 app = QApplication(sys.argv)
 app.setQuitOnLastWindowClosed(False)
 M.init_db()
+
+# 回归脚本不访问外网：关闭启动后的自动更新检查（每进程仅一次）。
+MainWindow._update_checked_run = True
 
 src = inspect.getsource(M)
 
@@ -349,6 +353,147 @@ for w in list(MainWindow.open_windows):
     except Exception:
         pass
 wait_ms(500)
+
+# ---- 本轮：版本检查 / 关于邮箱 / 启动恢复询问 / 占位标签 / 单实例 ----------
+check("当前版本号为 V0.2", M.APP_VERSION == "V0.2", M.APP_VERSION)
+check(
+    "更新比较 v0.3.0 新于 V0.2",
+    updates.is_newer("v0.3.0", M.APP_VERSION) is True,
+)
+check(
+    "更新比较 v0.2.1 新于 V0.2",
+    updates.is_newer("v0.2.1", M.APP_VERSION) is True,
+)
+check(
+    "更新比较 v0.2.0 等同 V0.2",
+    updates.is_newer("v0.2.0", M.APP_VERSION) is False,
+)
+check(
+    "更新比较 V0.2 不新于 v0.2.0",
+    updates.is_newer("V0.2", "v0.2.0") is False,
+)
+# 旧版本号归一化仍然成立（不依赖当前 APP_VERSION）
+check(
+    "旧版 V0.1 与 v0.1.0 视为相同",
+    updates.is_newer("v0.1.0", "V0.1") is False
+    and updates.is_newer("V0.1", "v0.1.0") is False,
+)
+check(
+    "更新源指向 GitHub Myriadic 仓库",
+    "XDEDMsxy/Myriadic" in updates.RELEASES_API,
+    updates.RELEASES_API,
+)
+
+about_html = MainWindow.about_html()
+check(
+    "关于框包含联系邮箱与 mailto 链接",
+    M.CONTACT_EMAIL in about_html
+    and f"mailto:{M.CONTACT_EMAIL}" in about_html,
+)
+
+sess_ini = pathlib.Path(tempfile.mkdtemp(prefix="myr_session_")) / "s.ini"
+
+
+def sess_settings():
+    return QSettings(str(sess_ini), QSettings.Format.IniFormat)
+
+
+s = sess_settings()
+s.setValue(
+    "session/windows",
+    json.dumps([{"urls": ["ntp"], "active": 0}]),
+)
+s.sync()
+check(
+    "仅新标签页的会话不弹恢复询问",
+    MainWindow.peek_restorable_windows(s) == [],
+)
+
+s.setValue(
+    "session/windows",
+    json.dumps([
+        {"urls": ["ntp", "file:///C:/Windows/win.ini"], "active": 1},
+        {"urls": ["file:///C:/Windows/win.ini"], "active": 0},
+    ]),
+)
+s.sync()
+peeked = MainWindow.peek_restorable_windows(s)
+check(
+    "含真实网页的多窗口会话可询问",
+    isinstance(peeked, list) and len(peeked) == 2,
+)
+
+s.remove("session/windows")
+s.setValue("session/urls", "file:///C:/Windows/win.ini")
+s.sync()
+check(
+    "兼容旧版单窗口 session/urls 键",
+    len(MainWindow.peek_restorable_windows(s)) == 1,
+)
+
+MainWindow.clear_saved_session(s)
+check(
+    "选择“不恢复”后清除会话键",
+    s.value("session/windows") in (None, "", [])
+    and s.value("session/urls") in (None, "", []),
+)
+
+# 首帧占位标签：构造后、延迟初始化前应为非 BrowserView 的静态占位
+ph_win = MainWindow(startup_windows=[])
+check(
+    "启动首帧存在静态占位标签",
+    ph_win.tabs.count() == 1
+    and ph_win._startup_placeholder is not None
+    and ph_win.current_view() is None,
+)
+wait_ready(ph_win, 10000)
+wait_ms(300)
+check(
+    "初始化后占位被真实标签替换",
+    ph_win._startup_placeholder is None
+    and ph_win.tabs.count() == 1
+    and isinstance(ph_win.current_view(), M.BrowserView),
+)
+ph_win.close()
+wait_ms(200)
+
+# 用户在询问中选择“恢复”：main 注入窗口快照，应还原窗口与标签数量
+MainWindow._quitting = False
+rw = MainWindow(startup_windows=[
+    {"urls": ["file:///C:/Windows/win.ini", "ntp"], "active": 0},
+    {"urls": ["file:///C:/Windows/win.ini"], "active": 0},
+])
+wait_ready(rw, 10000)
+deadline = 10000
+while deadline > 0 and len(MainWindow.open_windows) < 2:
+    wait_ms(100)
+    deadline -= 100
+for w in list(MainWindow.open_windows):
+    wait_ready(w, 10000)
+wait_ms(500)
+restored_counts = sorted(w.tabs.count() for w in MainWindow.open_windows)
+check(
+    "按询问结果恢复窗口数",
+    len(MainWindow.open_windows) == 2,
+    str(restored_counts),
+)
+check(
+    "按询问结果恢复各窗口标签数",
+    restored_counts == [1, 2],
+    str(restored_counts),
+)
+for w in list(MainWindow.open_windows):
+    try:
+        w.close()
+    except Exception:
+        pass
+wait_ms(400)
+
+check(
+    "单实例键与守卫函数已定义",
+    isinstance(M.SINGLE_INSTANCE_KEY, str)
+    and callable(M.acquire_single_instance),
+)
 
 failed = [n for n, ok, _ in results if not ok]
 print("\n==== 汇总 ====")
