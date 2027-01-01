@@ -1,6 +1,6 @@
 # MyRiadic Browser
 
-**版本：V0.2　|　开发者：Myriadic**
+**版本：V0.3　|　开发者：Myriadic**
 
 一个用 Python 写的多标签桌面浏览器，基于 **PySide6 + Qt WebEngine**
 （Chromium 内核，与新版 Microsoft Edge 同属 Chromium 内核家族）。
@@ -9,6 +9,13 @@
 
 ### 浏览与标签
 
+- **标签栏位于导航栏上方**（Chrome / Edge 式布局），深浅色切换时标签行即时换色
+- 网页右键菜单已全部中文化；在图片上可「在新标签页中打开图像 / 将图像另存为 /
+  复制图像 / 复制图像链接」
+- 地址栏左侧安全标识可查看当前站点证书（主题、颁发者、有效期、指纹、加密套件），
+  并区分安全 / HTTP 不安全 / 证书异常
+- 地址栏直接输入 `ftp://`、`ftps://`、`sftp://` 可在内置窗口浏览目录并下载文件
+  （FTP/FTPS 使用标准库，SFTP 基于 paramiko；凭据仅保存在本次内存中）
 - **极简新标签页**：打开即是居中搜索框，默认 Bing，可在页面上一键切换
   Bing / Google / 百度，也可在设置中配置自定义搜索引擎
 - 多标签页：新建 / 关闭 / 拖动排序 / 标题与网站图标同步
@@ -27,8 +34,8 @@
   点击工具栏的书签按钮（或右上角 ☰ →「书签」）以弹出菜单访问，文件夹以子菜单展示
 - 书签管理器（书签菜单内打开，`Ctrl+Shift+O`）支持树形整理
 - 历史记录支持**关键词搜索、单条删除、分页浏览**（不再限制 1000 条）与一键清空
-- 下载面板支持**暂停 / 继续 / 取消 / 重试**，并持久化下载记录，
-  可直接打开文件或所在文件夹
+- 下载管理器为**独立窗口**，支持**实时下载速度、剩余时间**显示与
+  暂停 / 继续 / 取消 / 重试，并持久化下载记录，可直接打开文件或所在文件夹
 
 ### 隐私与安全
 
@@ -49,6 +56,9 @@
 - 启动后自动检查 GitHub Releases 新版本（可在 ☰→帮助→「检查更新」手动检查），
   发现新版时提示并可前往下载；检查失败 / 无新版时静默
 - 浅色 / **深色主题**，可跟随系统切换
+- 设置中提供**高 DPI 缩放策略**与**软件渲染兼容模式**（关闭 GPU 合成，重启生效），
+  用于排查分数缩放下文字裁切、快速拖动地图/云图时的闪烁；URL 高频变化时的书签
+  判断已改为内存缓存，减少拖动时的卡顿
 - 页内查找（`Ctrl+F`）、页面缩放、全屏、开发者工具（`F12`）
 - 导出 PDF、清除 Cookie 与缓存
 - Cookie / localStorage / 缓存持久化，登录状态重启后保留
@@ -133,7 +143,7 @@ pyinstaller --noconfirm --clean --windowed --name MyRiadic ^
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
    ```
 
-3. 产物：`installer\MyRiadic_V0.2_Setup.exe`
+3. 产物：`installer\MyRiadic_V0.3_Setup.exe`
    （含开始菜单、可选桌面快捷方式与卸载程序，发布者为 Myriadic）
 
 ## 源码结构
@@ -147,7 +157,10 @@ MyRiadic/
 ├── requirements.txt
 ├── make_icon.py           # 生成应用图标
 ├── make_chinese_isl.py    # 生成简体中文安装语言包
-├── version_info.txt       # exe 版本资源（V0.2 / Myriadic）
+├── version_info.txt       # exe 版本资源（V0.3 / Myriadic）
+├── netprotocols.py        # FTP / FTPS / SFTP 目录与下载
+├── certs.py               # 站点证书读取与安全状态
+├── render_compat.py       # 高 DPI 与 Chromium 合成参数
 ├── installer.iss          # Inno Setup 安装包脚本
 ├── build.bat              # 一键打包脚本
 ├── docs/

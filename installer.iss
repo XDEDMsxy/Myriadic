@@ -1,9 +1,9 @@
-; MyRiadic V0.2 Windows 安装包脚本 —— Inno Setup 6
+; MyRiadic V0.3 Windows 安装包脚本 —— Inno Setup 6
 ; 编译：ISCC.exe installer.iss
 
 #define MyAppName "MyRiadic"
-#define MyAppVersion "0.2"
-#define MyAppFullVersion "V0.2"
+#define MyAppVersion "0.3"
+#define MyAppFullVersion "V0.3"
 #define MyAppPublisher "Myriadic"
 #define MyAppExeName "MyRiadic.exe"
 
@@ -18,7 +18,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=installer
-OutputBaseFilename=MyRiadic_V0.2_Setup
+OutputBaseFilename=MyRiadic_V0.3_Setup
 SetupIconFile=assets\myriadic.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max

@@ -78,13 +78,18 @@ QTabWidget { background: #1b202b; }
 QTabWidget::pane {
     background: #1b202b; border: none; border-top: 1px solid #232838;
 }
+QWidget#tabStrip {
+    background: #14171f; border-bottom: 1px solid #232838;
+}
+QStackedWidget#pageStack { background: #1b202b; }
 QTabBar {
-    background: #14171f; qproperty-drawBase: 0;
+    background: transparent; qproperty-drawBase: 0;
 }
 QTabBar::tab {
     background: #1d222e; color: #93a0b8;
+    padding: 7px 14px 8px 14px; min-height: 20px;
     border-top-left-radius: 10px; border-top-right-radius: 10px;
-    padding: 8px 14px; margin-right: 3px;
+    margin: 4px 3px 0 3px;
 }
 QTabBar::tab:selected {
     background: #262c3a; color: #f2f5fc; font-weight: 600;
@@ -92,6 +97,12 @@ QTabBar::tab:selected {
 QTabBar::tab:hover:!selected { background: #232937; color: #c6cfdf; }
 QTabBar::close-button { border-radius: 6px; }
 QTabBar::close-button:hover { background: #3a445c; }
+
+QPushButton#securityBtn[level="secure"] { color: #3fb950; }
+QPushButton#securityBtn[level="warning"] { color: #d29922; }
+QPushButton#securityBtn[level="danger"] { color: #f85149; }
+QPushButton#securityBtn[level="neutral"] { color: #9aa6bd; }
+QMainWindow#downloadWindow, QWidget#downloadRow { background: #14171f; }
 
 /* ===== 菜单栏 / 菜单 ===== */
 QMenuBar {

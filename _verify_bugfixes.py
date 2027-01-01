@@ -355,22 +355,22 @@ for w in list(MainWindow.open_windows):
 wait_ms(500)
 
 # ---- 本轮：版本检查 / 关于邮箱 / 启动恢复询问 / 占位标签 / 单实例 ----------
-check("当前版本号为 V0.2", M.APP_VERSION == "V0.2", M.APP_VERSION)
+check("当前版本号为 V0.3", M.APP_VERSION == "V0.3", M.APP_VERSION)
 check(
-    "更新比较 v0.3.0 新于 V0.2",
-    updates.is_newer("v0.3.0", M.APP_VERSION) is True,
+    "更新比较 v0.4.0 新于 V0.3",
+    updates.is_newer("v0.4.0", M.APP_VERSION) is True,
 )
 check(
-    "更新比较 v0.2.1 新于 V0.2",
-    updates.is_newer("v0.2.1", M.APP_VERSION) is True,
+    "更新比较 v0.3.1 新于 V0.3",
+    updates.is_newer("v0.3.1", M.APP_VERSION) is True,
 )
 check(
-    "更新比较 v0.2.0 等同 V0.2",
-    updates.is_newer("v0.2.0", M.APP_VERSION) is False,
+    "更新比较 v0.3.0 等同 V0.3",
+    updates.is_newer("v0.3.0", M.APP_VERSION) is False,
 )
 check(
-    "更新比较 V0.2 不新于 v0.2.0",
-    updates.is_newer("V0.2", "v0.2.0") is False,
+    "更新比较 V0.3 不新于 v0.3.0",
+    updates.is_newer("V0.3", "v0.3.0") is False,
 )
 # 旧版本号归一化仍然成立（不依赖当前 APP_VERSION）
 check(
@@ -494,6 +494,121 @@ check(
     isinstance(M.SINGLE_INSTANCE_KEY, str)
     and callable(M.acquire_single_instance),
 )
+
+# ===========================================================================
+# V0.3：下载速度 / 标签上移 / 下载独立窗 / 安全证书 / FTP 协议 / 中文菜单 / 渲染
+# ===========================================================================
+import netprotocols  # noqa: E402
+import render_compat  # noqa: E402
+import certs as cert_mod  # noqa: E402
+from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtWidgets import QWidget  # noqa: E402
+
+check("字节格式化", M.format_bytes(2048) == "2.0 KB", M.format_bytes(2048))
+check("速度格式化含 /s", "MB/s" in M.format_rate(1024 * 1024))
+check("剩余时间格式化", "剩余" in M.format_eta(90))
+
+check("识别 ftp/ftps/sftp 协议",
+      netprotocols.is_remote_url("ftp://h/")
+      and netprotocols.is_remote_url("ftps://h/")
+      and netprotocols.is_remote_url("sftp://h/")
+      and not netprotocols.is_remote_url("https://h/"))
+_parts = netprotocols.split_remote("ftp://u:p@host:2121/a/b.txt")
+check("拆分远程 URL 凭据/端口/路径",
+      _parts["host"] == "host" and _parts["port"] == 2121
+      and _parts["username"] == "u" and _parts["path"] == "/a/b.txt",
+      str(_parts))
+check("远程路径取上级目录", netprotocols.parent_path("/a/b") == "/a")
+_file_entry = netprotocols.parse_list_line(
+    "-rw-r--r-- 1 u g 1234 Jan  2 03:04 f.txt"
+)
+_dir_entry = netprotocols.parse_list_line(
+    "drwxr-xr-x 2 u g 4096 Jan  2 03:04 folder"
+)
+check("解析 Unix LIST 文件行",
+      _file_entry and _file_entry[0] == "f.txt"
+      and _file_entry[1] is False and _file_entry[2] == 1234,
+      str(_file_entry))
+check("解析 Unix LIST 目录行",
+      _dir_entry and _dir_entry[0] == "folder" and _dir_entry[1] is True)
+_list_html = netprotocols.render_listing(
+    "ftp://host/", "/", [_file_entry, _dir_entry]
+)
+check("目录 HTML 含文件名与相对链接",
+      "f.txt" in _list_html and 'href="f.txt"' in _list_html
+      and "folder" in _list_html)
+check("错误页可渲染", "失败" in netprotocols.render_error(
+    "ftp://h/", "boom"))
+
+check("渲染参数默认含防棋盘闪烁开关",
+      "--disable-checker-imaging"
+      in render_compat.build_chromium_flags(False))
+_soft_flags = render_compat.build_chromium_flags(True)
+check("软件兼容模式关闭 GPU 合成/光栅化",
+      "--disable-gpu-compositing" in _soft_flags
+      and "--disable-gpu-rasterization" in _soft_flags)
+check("DPI 策略非法值回退 pass",
+      render_compat.normalize_policy("nope") == "pass")
+check("DPI 策略可设置为 round",
+      render_compat.apply_dpi_policy("round") == "round")
+
+check("HTTPS 安全状态",
+      cert_mod.security_state(QUrl("https://e.com"))["level"] == "secure")
+check("HTTP 标记为警告",
+      cert_mod.security_state(QUrl("http://e.com"))["level"] == "warning")
+check("明文 FTP 标记警告",
+      cert_mod.security_state(QUrl("ftp://e.com/"))["level"] == "warning")
+check("SFTP 标记加密",
+      cert_mod.security_state(QUrl("sftp://e.com/"))["level"] == "secure")
+check("证书错误标记危险",
+      cert_mod.security_state(
+          QUrl("https://e.com"), "证书已过期")["level"] == "danger")
+
+# TabStack：标签条 + 导航 chrome + 页面堆栈的同步
+_ts = M.TabStack()
+_w1, _w2 = QWidget(), QWidget()
+_i1 = _ts.addTab(_w1, "A")
+_i2 = _ts.addTab(_w2, "B")
+check("TabStack 增删与文本",
+      _ts.count() == 2 and _ts.widget(_i1) is _w1
+      and _ts.tabText(_i2) == "B")
+_events = []
+_ts.currentChanged.connect(lambda i: _events.append(i))
+_ts.setCurrentIndex(1)
+check("TabStack 切换同步堆栈并发信号",
+      _ts.currentIndex() == 1 and _ts.currentWidget() is _w2
+      and 1 in _events)
+_ts.removeTab(0)
+check("TabStack 删除后索引对齐",
+      _ts.count() == 1 and _ts.currentWidget() is _w2)
+
+# 浏览器视图使用自建中文右键菜单，且图片媒体类型枚举存在
+check("BrowserView 重写了 contextMenuEvent",
+      "contextMenuEvent" in M.BrowserView.__dict__)
+from PySide6.QtWebEngineCore import QWebEngineContextMenuRequest  # noqa: E402
+check("WebEngine 图片菜单请求类型可用",
+      hasattr(QWebEngineContextMenuRequest, "MediaType"))
+
+v3 = MainWindow(startup_windows=[])
+check("主窗口使用 TabStack 且标签在导航上方",
+      isinstance(v3.tabs, M.TabStack) and v3.tabs.chrome.count() >= 2)
+check("地址栏安全按钮已创建", hasattr(v3, "security_btn"))
+check("下载改为独立窗口且移除底部 Dock",
+      isinstance(v3.download_window, M.DownloadWindow)
+      and not hasattr(v3, "download_dock"))
+check("下载窗口初始隐藏", v3.download_window.isHidden())
+v3.show_download_window()
+wait_ms(60)
+check("可弹出独立下载窗口", not v3.download_window.isHidden())
+v3.download_window.hide()
+check("ftp 地址不被当成搜索词",
+      v3.resolve_input("ftp://host/dir/f.txt").scheme() == "ftp")
+wait_ready(v3, 10000)
+wait_ms(400)
+check("新标签页不显示安全按钮", v3.security_btn.isHidden())
+check("书签内存缓存已就绪", v3._bookmark_cache_ready is True)
+v3.close()
+wait_ms(200)
 
 failed = [n for n, ok, _ in results if not ok]
 print("\n==== 汇总 ====")

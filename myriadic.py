@@ -26,8 +26,10 @@ import os
 import re
 import sys
 import json
+import time
 import sqlite3
 import datetime
+import threading
 import urllib.parse
 from html import escape as html_escape
 from pathlib import Path
@@ -35,6 +37,7 @@ from pathlib import Path
 from PySide6.QtCore import (
     Qt, QUrl, QUrlQuery, QTimer, QSettings, QStandardPaths, QMarginsF,
     QSize, QStringListModel, Signal, QLibraryInfo, QTranslator, QEvent,
+    QObject,
 )
 from PySide6.QtGui import (
     QAction, QIcon, QPixmap, QPainter, QColor, QFont, QKeySequence,
@@ -43,15 +46,16 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QTabWidget, QToolBar, QMenu, QMessageBox,
-    QFileDialog, QDialog, QTableWidget, QTableWidgetItem, QHeaderView,
-    QListWidget, QListWidgetItem, QProgressBar, QComboBox, QFormLayout,
-    QDialogButtonBox, QDockWidget, QSizePolicy, QCompleter, QStyle,
-    QAbstractItemView, QTreeWidget, QTreeWidgetItem, QTextEdit, QSpinBox,
-    QCheckBox,
+    QLineEdit, QPushButton, QTabWidget, QTabBar, QStackedWidget, QToolBar,
+    QMenu, QMessageBox, QFileDialog, QDialog, QTableWidget, QTableWidgetItem,
+    QHeaderView, QListWidget, QListWidgetItem, QProgressBar, QComboBox,
+    QFormLayout, QDialogButtonBox, QDockWidget, QSizePolicy, QCompleter,
+    QStyle, QAbstractItemView, QTreeWidget, QTreeWidgetItem, QTextEdit,
+    QSpinBox, QCheckBox, QInputDialog,
 )
 from PySide6.QtWebEngineCore import (
     QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineScript,
+    QWebEngineContextMenuRequest,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -59,6 +63,9 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 import theme
 import privacy
 import updates
+import render_compat
+import netprotocols
+import certs as cert_mod
 
 try:  # Qt 6.2+
     from PySide6.QtWebEngineCore import QWebEngineDownloadRequest
@@ -67,7 +74,7 @@ except ImportError:  # pragma: no cover - 极旧版本兼容
 
 
 APP_NAME = "MyRiadic"
-APP_VERSION = "V0.2"
+APP_VERSION = "V0.3"
 APP_DEVELOPER = "Myriadic"
 # “关于”中展示的开发者联系邮箱
 CONTACT_EMAIL = "rylen.sun@outlook.com"
@@ -131,16 +138,35 @@ QTabWidget::pane {
     border: none; background: #ffffff;
     border-top: 1px solid #e6eaf2;
 }
+QWidget#tabStrip {
+    background: #f5f7fb;
+    border-bottom: 1px solid #e9edf5;
+}
+QStackedWidget#pageStack { background: #ffffff; }
 QTabBar {
-    background: #f5f7fb; qproperty-drawBase: 0;
+    background: transparent; qproperty-drawBase: 0;
 }
 QTabBar::tab {
-    background: #eaeef6; color: #5a6172; padding: 8px 14px;
+    background: #eaeef6; color: #5a6172;
+    padding: 7px 14px 8px 14px; min-height: 20px;
     border-top-left-radius: 10px; border-top-right-radius: 10px;
-    margin-right: 3px; min-width: 120px; max-width: 220px;
+    margin: 4px 3px 0 3px; min-width: 120px; max-width: 220px;
 }
 QTabBar::tab:selected { background: #ffffff; color: #1f2430; font-weight: 600; }
 QTabBar::tab:hover:!selected { background: #e0e6f1; }
+QTabBar::close-button { border-radius: 5px; padding: 2px; }
+QTabBar::close-button:hover { background: #d3dbea; }
+
+QPushButton#securityBtn {
+    font-size: 14px; padding: 4px 8px; border-radius: 8px;
+}
+QPushButton#securityBtn[level="secure"] { color: #1a7f37; }
+QPushButton#securityBtn[level="warning"] { color: #b8860b; }
+QPushButton#securityBtn[level="danger"] { color: #d1242f; }
+QPushButton#securityBtn[level="neutral"] { color: #7a8194; }
+
+QMainWindow#downloadWindow { background: #f5f7fb; }
+QWidget#downloadRow QLabel { background: transparent; }
 
 QMenuBar { background: #f5f7fb; padding: 2px; }
 QMenuBar::item { background: transparent; padding: 6px 12px; border-radius: 8px; }
@@ -149,7 +175,7 @@ QMenu {
     background: #ffffff; border: 1px solid #e4e8f0; border-radius: 10px;
     padding: 6px;
 }
-QMenu::item { padding: 7px 22px 7px 16px; border-radius: 7px; }
+QMenu::item { padding: 8px 24px 8px 16px; border-radius: 7px; min-height: 20px; }
 QMenu::item:selected { background: #eaf1ff; color: #2b5fd9; }
 QMenu::separator { height: 1px; background: #eef0f5; margin: 6px 8px; }
 
@@ -329,7 +355,10 @@ def looks_like_url(text: str) -> bool:
     text = text.strip()
     if not text or " " in text:
         return False
-    if text.startswith(("http://", "https://", "file://", "about:")):
+    if text.startswith((
+        "http://", "https://", "file://", "about:",
+        "ftp://", "ftps://", "sftp://",
+    )):
         return True
     if text.startswith("localhost") or text.startswith("127.0.0.1"):
         return True
@@ -367,6 +396,43 @@ def unique_file_path(folder: Path, filename: str) -> Path:
         i += 1
 
 
+def format_bytes(num: float | int | None) -> str:
+    if num is None:
+        return "0 B"
+    try:
+        value = float(num)
+    except (TypeError, ValueError):
+        return "0 B"
+    if value < 1024:
+        return f"{int(value)} B"
+    units = ("KB", "MB", "GB", "TB")
+    value /= 1024.0
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} TB"
+
+
+def format_rate(bytes_per_sec: float) -> str:
+    if bytes_per_sec <= 0:
+        return "0 KB/s"
+    return f"{format_bytes(bytes_per_sec)}/s"
+
+
+def format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0 or seconds > 60 * 60 * 99:
+        return ""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"剩余 {seconds} 秒"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"剩余 {minutes} 分 {sec} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"剩余 {hours} 时 {minutes} 分"
+
+
 def make_app_icon() -> QIcon:
     """用代码绘制一个渐变圆形 M 图标，无需外部资源。"""
     pix = QPixmap(64, 64)
@@ -388,6 +454,189 @@ def make_app_icon() -> QIcon:
 
 
 # ---------------------------------------------------------------------------
+# 标签容器：标签条位于导航栏上方
+# ---------------------------------------------------------------------------
+
+class TabStack(QWidget):
+    """用 QTabBar + QStackedWidget 组合，以便在标签条与页面之间插入导航栏。
+
+    对外暴露本项目实际使用到的 QTabWidget 接口（addTab/removeTab/widget/
+    tabText/setTabIcon/cornerWidget 等），从而把“标签栏在地址栏上方”的布局
+    改动限制在本类与 _setup_* 中，避免重写全部标签逻辑。
+    """
+
+    currentChanged = Signal(int)
+    tabCloseRequested = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("tabStack")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.header = QWidget()
+        self.header.setObjectName("tabStrip")
+        header_layout = QHBoxLayout(self.header)
+        header_layout.setContentsMargins(8, 2, 8, 0)
+        header_layout.setSpacing(0)
+
+        self.bar = QTabBar()
+        self.bar.setDrawBase(False)
+        self.bar.setDocumentMode(True)
+        self.bar.setExpanding(False)
+        self.bar.setUsesScrollButtons(True)
+        self.bar.setMovable(True)
+        self.bar.setTabsClosable(True)
+        header_layout.addWidget(self.bar, 1)
+
+        self._corner = QWidget()
+        self._corner_layout = QHBoxLayout(self._corner)
+        self._corner_layout.setContentsMargins(0, 0, 0, 0)
+        self._corner_layout.setSpacing(2)
+        header_layout.addWidget(self._corner, 0, Qt.AlignmentFlag.AlignBottom)
+
+        root.addWidget(self.header)
+
+        # 导航栏 / 查找栏等“标签条之下、页面之上”的控件插入此布局。
+        self.chrome = QVBoxLayout()
+        self.chrome.setContentsMargins(0, 0, 0, 0)
+        self.chrome.setSpacing(0)
+        root.addLayout(self.chrome)
+
+        self.stack = QStackedWidget()
+        self.stack.setObjectName("pageStack")
+        root.addWidget(self.stack, 1)
+
+        self.bar.currentChanged.connect(self._on_bar_current_changed)
+        self.bar.tabCloseRequested.connect(self.tabCloseRequested)
+        self.bar.tabMoved.connect(self._on_tab_moved)
+        self._syncing = False
+
+    # -- 布局相关 ----------------------------------------------------------
+    def add_chrome_widget(self, widget: QWidget) -> None:
+        self.chrome.addWidget(widget)
+
+    def cornerWidget(self):  # noqa: N802 (对齐 QTabWidget API)
+        return self._corner
+
+    def setCornerWidget(self, widget, _corner=Qt.Corner.TopRightCorner):  # noqa: N802
+        while self._corner_layout.count():
+            item = self._corner_layout.takeAt(0)
+            old = item.widget()
+            if old is not None:
+                old.setParent(None)
+        if widget is not None:
+            self._corner_layout.addWidget(widget)
+
+    def tabBar(self):  # noqa: N802
+        return self.bar
+
+    # -- 标签增删改查 ------------------------------------------------------
+    def addTab(self, widget, text: str) -> int:  # noqa: N802
+        index = self.stack.addWidget(widget)
+        self.bar.insertTab(index, text)
+        return index
+
+    def insertTab(self, index: int, widget, text: str) -> int:  # noqa: N802
+        self.stack.insertWidget(index, widget)
+        self.bar.insertTab(index, text)
+        return index
+
+    def removeTab(self, index: int) -> None:  # noqa: N802
+        self.bar.removeTab(index)
+        widget = self.stack.widget(index)
+        self.stack.removeWidget(widget)
+
+    def count(self) -> int:
+        return self.stack.count()
+
+    def widget(self, index: int):
+        return self.stack.widget(index)
+
+    def currentWidget(self):  # noqa: N802
+        return self.stack.currentWidget()
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self.bar.currentIndex()
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        self.bar.setCurrentIndex(index)
+        self.stack.setCurrentIndex(index)
+
+    def indexOf(self, widget) -> int:  # noqa: N802
+        return self.stack.indexOf(widget)
+
+    def tabText(self, index: int) -> str:  # noqa: N802
+        return self.bar.tabText(index)
+
+    def setTabText(self, index: int, text: str) -> None:  # noqa: N802
+        self.bar.setTabText(index, text)
+
+    def setTabToolTip(self, index: int, tip: str) -> None:  # noqa: N802
+        self.bar.setTabToolTip(index, tip)
+
+    def setTabIcon(self, index: int, icon) -> None:  # noqa: N802
+        self.bar.setTabIcon(index, icon)
+
+    def setMovable(self, movable: bool) -> None:  # noqa: N802
+        self.bar.setMovable(movable)
+
+    def setTabsClosable(self, closable: bool) -> None:  # noqa: N802
+        self.bar.setTabsClosable(closable)
+
+    def setDocumentMode(self, _enabled: bool) -> None:  # noqa: N802
+        self.bar.setDocumentMode(True)
+
+    # -- 内部同步 ----------------------------------------------------------
+    def _on_bar_current_changed(self, index: int) -> None:
+        if self._syncing:
+            return
+        self.stack.setCurrentIndex(index)
+        self.currentChanged.emit(index)
+
+    def _on_tab_moved(self, from_index: int, to_index: int) -> None:
+        # QTabBar 拖动只移动标签按钮，QStackedWidget 中的页面顺序需同步。
+        if from_index == to_index:
+            return
+        current = self.bar.currentIndex()
+        widget = self.stack.widget(from_index)
+        if widget is None:
+            return
+        self._syncing = True
+        try:
+            self.stack.removeWidget(widget)
+            self.stack.insertWidget(to_index, widget)
+            if 0 <= current < self.stack.count():
+                self.stack.setCurrentIndex(current)
+        finally:
+            self._syncing = False
+
+
+class DownloadWindow(QMainWindow):
+    """独立下载管理器窗口：关闭按钮只隐藏，保留所有下载行与进度。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("downloadWindow")
+        self.setWindowTitle("下载内容")
+        self.resize(580, 620)
+        self.download_list = QListWidget()
+        self.download_list.setAlternatingRowColors(False)
+        self.setCentralWidget(self.download_list)
+
+    def closeEvent(self, event):  # noqa: N802
+        event.ignore()
+        self.hide()
+
+
+class RemoteTaskBridge(QObject):
+    """把 FTP/SFTP 工作线程的结果排队回 UI 线程。"""
+
+    finished = Signal(object)
+
+
+# ---------------------------------------------------------------------------
 # 浏览器标签视图
 # ---------------------------------------------------------------------------
 
@@ -400,8 +649,27 @@ class BrowserPage(QWebEnginePage):
     def __init__(self, profile: QWebEngineProfile, view: "BrowserView"):
         super().__init__(profile, view)
         self._view = view
+        # 最近一次证书错误描述（供地址栏安全标识使用）；None 表示无异常。
+        self.cert_error_description: str | None = None
+        try:
+            self.certificateError.connect(self._on_certificate_error)
+        except Exception:
+            pass
+
+    def _on_certificate_error(self, error) -> None:
+        try:
+            self.cert_error_description = error.errorDescription()
+        except Exception:
+            self.cert_error_description = "证书校验失败"
 
     def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+        if is_main_frame and netprotocols.is_remote_url(url):
+            # Chromium 已不支持 FTP/FTPS/SFTP，交给 Python 协议层渲染。
+            QTimer.singleShot(
+                0,
+                lambda: self._view.win.handle_remote_protocol(self._view, url),
+            )
+            return False
         if is_main_frame and url.host() == NTP_HOST:
             # 延迟到导航决策之外执行，避免在回调中再次加载导致递归
             QTimer.singleShot(
@@ -449,6 +717,102 @@ class BrowserView(QWebEngineView):
     def createWindow(self, _window_type):  # noqa: N802 (Qt API)
         # 新窗口请求的 URL 由 Qt 自动加载，这里不要预载新标签页
         return self.win.create_tab(load_ntp=False)
+
+    def contextMenuEvent(self, event):  # noqa: N802 (Qt API)
+        """自建中文右键菜单，替代 WebEngine 默认英文菜单。"""
+        page = self.page()
+        req = None
+        try:
+            req = self.lastContextMenuRequest()
+        except Exception:
+            req = None
+
+        menu = QMenu(self)
+        WA = QWebEnginePage.WebAction
+
+        def add_action(text: str, web_action=None, callback=None,
+                       enabled: bool = True):
+            act = menu.addAction(text)
+            if web_action is not None and page is not None:
+                try:
+                    source = page.action(web_action)
+                    if source is not None:
+                        enabled = enabled and source.isEnabled()
+                except Exception:
+                    pass
+                act.triggered.connect(
+                    lambda _checked=False, a=web_action: page.triggerAction(a)
+                )
+            elif callback is not None:
+                act.triggered.connect(lambda _checked=False: callback())
+            act.setEnabled(enabled)
+            return act
+
+        media_type = None
+        media_url = QUrl()
+        link_url = QUrl()
+        selected = ""
+        editable = False
+        if req is not None:
+            try:
+                media_type = req.mediaType()
+                media_url = req.mediaUrl()
+                link_url = req.linkUrl()
+                selected = req.selectedText()
+                editable = req.isContentEditable()
+            except Exception:
+                pass
+
+        MT = getattr(QWebEngineContextMenuRequest, "MediaType", None)
+        is_image = bool(
+            MT is not None and media_type == getattr(MT, "MediaImage", -1)
+            and media_url.isValid()
+        )
+        is_link = link_url.isValid() and not link_url.isEmpty()
+
+        # 1) 图片菜单（对照用户提供的截图顺序）
+        if is_image:
+            add_action(
+                "在新标签页中打开图像",
+                callback=lambda u=QUrl(media_url): self.win.create_tab(u),
+            )
+            add_action("将图像另存为…", WA.DownloadImageToDisk)
+            add_action("复制图像", WA.CopyImageToClipboard)
+            add_action("复制图像链接", WA.CopyImageUrlToClipboard)
+            menu.addSeparator()
+
+        # 2) 链接菜单
+        if is_link:
+            add_action("在新标签页中打开链接", WA.OpenLinkInNewTab)
+            add_action("下载链接内容…", WA.DownloadLinkToDisk)
+            add_action("复制链接地址", WA.CopyLinkToClipboard)
+            menu.addSeparator()
+
+        # 3) 文本 / 编辑菜单
+        if editable:
+            add_action("剪切", WA.Cut)
+            add_action("复制", WA.Copy)
+            add_action("粘贴", WA.Paste)
+            add_action("全选", WA.SelectAll)
+            menu.addSeparator()
+        elif selected:
+            add_action("复制", WA.Copy)
+            add_action("全选", WA.SelectAll)
+            menu.addSeparator()
+
+        # 4) 常规导航 / 页面操作
+        add_action("后退", WA.Back)
+        add_action("前进", WA.Forward)
+        add_action("重新加载", WA.Reload)
+        menu.addSeparator()
+        add_action("将网页另存为…", WA.SavePage)
+        add_action("查看网页源代码", WA.ViewSource)
+
+        try:
+            menu.exec(event.globalPos())
+        except Exception:
+            menu.exec(self.mapToGlobal(event.pos()))
+        event.accept()
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +947,10 @@ class MainWindow(QMainWindow):
         self.closed_tabs: list[tuple[str, str]] = []
         # 本次运行已询问过保存的凭据键，避免重复弹窗
         self._pw_prompted: set[tuple] = set()
+        # 书签 URL 内存集合：URL 高频变化（地图拖动）时避免逐次查 SQLite。
+        self._bookmark_urls: set[str] = set()
+        # 远程协议（FTP/SFTP）工作线程桥接对象，按标签持有防止被回收。
+        self._remote_bridges: list = []
         # 内核 / 会话是否已完成延迟初始化
         self._ready = False
 
@@ -596,7 +964,7 @@ class MainWindow(QMainWindow):
         self._setup_tabs()
         self._setup_toolbar()
         self._setup_find_bar()
-        self._setup_download_dock()
+        self._setup_download_window()
         self._setup_statusbar()
         self._setup_menus()
         self._setup_shortcuts()
@@ -676,7 +1044,8 @@ class MainWindow(QMainWindow):
             apply_privacy_settings(self.interceptor, self.settings)
 
     def _setup_tabs(self) -> None:
-        self.tabs = QTabWidget()
+        # 结构（自上而下）：标签条 → 导航工具栏 → 查找栏 → 页面堆栈。
+        self.tabs = TabStack()
         self.tabs.setDocumentMode(True)
         self.tabs.setTabsClosable(True)
         self.tabs.setMovable(True)
@@ -695,14 +1064,7 @@ class MainWindow(QMainWindow):
         new_tab_btn.clicked.connect(lambda: self.create_tab())
         self.tabs.setCornerWidget(new_tab_btn, Qt.Corner.TopRightCorner)
 
-        # 中央区域：标签页 + 底部查找栏
-        central = QWidget()
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.tabs)
-        layout.addWidget(self.find_bar_placeholder())
-        self.setCentralWidget(central)
+        self.setCentralWidget(self.tabs)
 
         # 启动占位标签：Chromium Profile 初始化与会话恢复延迟到首帧之后，
         # 先放一个静态标签，避免窗口刚出现时标签栏/内容区全空、随后再突变，
@@ -722,18 +1084,13 @@ class MainWindow(QMainWindow):
         placeholder.deleteLater()
         self._startup_placeholder = None
 
-    def find_bar_placeholder(self) -> QWidget:
-        # 真正的查找栏在 _setup_find_bar 创建，这里先占位
-        self._find_holder = QWidget()
-        self._find_holder_layout = QVBoxLayout(self._find_holder)
-        self._find_holder_layout.setContentsMargins(0, 0, 0, 0)
-        return self._find_holder
-
     def _setup_toolbar(self) -> None:
         toolbar = QToolBar("导航工具栏")
         toolbar.setMovable(False)
+        toolbar.setFloatable(False)
         toolbar.setIconSize(QSize(18, 18))
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
+        # 导航栏位于标签条之下、页面之上（TabStack.chrome）。
+        self.tabs.add_chrome_widget(toolbar)
 
         style = self.style()
         self.back_action = QAction(
@@ -763,7 +1120,18 @@ class MainWindow(QMainWindow):
         url_container = QWidget()
         url_layout = QHBoxLayout(url_container)
         url_layout.setContentsMargins(0, 0, 0, 0)
-        url_layout.setSpacing(0)
+        url_layout.setSpacing(2)
+
+        self.security_btn = QPushButton("")
+        self.security_btn.setObjectName("securityBtn")
+        self.security_btn.setFlat(True)
+        self.security_btn.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.security_btn.clicked.connect(self.show_security_info)
+        self.security_btn.hide()
+        url_layout.addWidget(self.security_btn)
+
         self.url_bar = QLineEdit()
         self.url_bar.setPlaceholderText("搜索或输入网址")
         self.url_bar.setClearButtonEnabled(True)
@@ -836,21 +1204,20 @@ class MainWindow(QMainWindow):
         bar_layout.addStretch()
 
         self.find_bar.hide()
-        self._find_holder_layout.addWidget(self.find_bar)
+        self.tabs.add_chrome_widget(self.find_bar)
 
-    def _setup_download_dock(self) -> None:
-        self.download_dock = QDockWidget("下载内容", self)
-        self.download_dock.setAllowedAreas(
-            Qt.DockWidgetArea.BottomDockWidgetArea
-            | Qt.DockWidgetArea.RightDockWidgetArea
-        )
-        self.download_list = QListWidget()
-        self.download_dock.setWidget(self.download_list)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea,
-                           self.download_dock)
-        self.download_dock.hide()
+    def _setup_download_window(self) -> None:
+        # V0.3：下载管理器改为独立窗口（关闭只隐藏，保留进度与记录）。
+        self.download_window = DownloadWindow(self)
+        self.download_list = self.download_window.download_list
+        self.download_window.hide()
         # 启动时展示历史下载记录（数据库已在 main() 中初始化）
         QTimer.singleShot(0, self.load_download_history)
+
+    def show_download_window(self) -> None:
+        self.download_window.show()
+        self.download_window.raise_()
+        self.download_window.activateWindow()
 
     def _setup_statusbar(self) -> None:
         self.status = self.statusBar()
@@ -1250,6 +1617,7 @@ class MainWindow(QMainWindow):
         self.url_bar.setCursorPosition(0)
         self.update_nav_actions()
         self.update_bookmark_star()
+        self.update_security_indicator()
         self.setWindowTitle(
             f"{self.tabs.tabText(self.tabs.currentIndex())} - "
             f"{APP_NAME} {APP_VERSION}"
@@ -1277,8 +1645,13 @@ class MainWindow(QMainWindow):
             self.url_bar.setCursorPosition(0)
         self.update_nav_actions()
         self.update_bookmark_star()
+        self.update_security_indicator()
 
     def on_load_started(self, view: BrowserView) -> None:
+        try:
+            view.page().cert_error_description = None
+        except Exception:
+            pass
         if view is self.current_view():
             self.progress.show()
             self.progress.setValue(0)
@@ -1304,6 +1677,7 @@ class MainWindow(QMainWindow):
             if not self.incognito:
                 self.record_history(view)
             self.maybe_autofill(view)
+        self.update_security_indicator()
 
     def update_nav_actions(self) -> None:
         view = self.current_view()
@@ -1325,7 +1699,10 @@ class MainWindow(QMainWindow):
     def resolve_input(self, text: str) -> QUrl:
         text = text.strip()
         if looks_like_url(text):
-            if text.startswith(("http://", "https://", "file://", "about:")):
+            if text.startswith((
+                "http://", "https://", "file://", "about:",
+                "ftp://", "ftps://", "sftp://",
+            )):
                 return QUrl(text)
             return QUrl("https://" + text)
         query = urllib.parse.quote_plus(text)
@@ -1399,6 +1776,9 @@ class MainWindow(QMainWindow):
     def is_bookmarked(self, url: str) -> bool:
         if not url:
             return False
+        # URL 会在地图快速拖动时高频变化，优先查内存集合避免同步 SQLite。
+        if getattr(self, "_bookmark_cache_ready", False):
+            return url in self._bookmark_urls
         with get_db() as conn:
             row = conn.execute(
                 "SELECT 1 FROM bookmarks WHERE url = ?", (url,)
@@ -1503,6 +1883,15 @@ class MainWindow(QMainWindow):
 
     def refresh_bookmarks(self) -> None:
         folders, marks = self._bookmark_rows()
+
+        # 同步书签 URL 内存缓存，供地址栏星标高频判断使用。
+        try:
+            self._bookmark_urls = {
+                str(row["url"]) for row in marks if row["url"]
+            }
+        except Exception:
+            self._bookmark_urls = set()
+        self._bookmark_cache_ready = True
 
         # 顶部“书签”菜单：固定操作 + 动态条目
         self.m_bookmarks.clear()
@@ -2315,7 +2704,7 @@ class MainWindow(QMainWindow):
             else self._download_insert(url, target.name, str(target))
         )
 
-        self.download_dock.show()
+        self.show_download_window()
         self._add_download_row(download, target, download_id)
 
     def _file_buttons(self, layout, target: Path):
@@ -2375,22 +2764,59 @@ class MainWindow(QMainWindow):
 
         paused = {"value": False}
         finished = {"value": False}
+        speed_state = {
+            "last_bytes": 0, "last_time": time.monotonic(), "ema": 0.0,
+        }
 
-        def update_progress():
+        def current_speed(received: int) -> float:
+            now = time.monotonic()
+            dt = now - speed_state["last_time"]
+            if dt >= 0.4:
+                instant = max(
+                    0.0,
+                    (received - speed_state["last_bytes"]) / dt,
+                )
+                ema = speed_state["ema"]
+                speed_state["ema"] = (
+                    instant if ema <= 0 else ema * 0.6 + instant * 0.4
+                )
+                speed_state["last_bytes"] = received
+                speed_state["last_time"] = now
+            return speed_state["ema"]
+
+        def render_progress() -> None:
+            if paused["value"] or finished["value"]:
+                return
             total = download.totalBytes()
             received = download.receivedBytes()
+            speed = current_speed(received)
             if total and total > 0:
                 progress.setRange(0, 100)
                 progress.setValue(int(received * 100 / total))
+                eta = (total - received) / speed if speed > 1024 else None
                 status_label.setText(
-                    f"{received / 1e6:.1f} / {total / 1e6:.1f} MB"
+                    f"{format_bytes(received)} / {format_bytes(total)}"
+                    f" · {format_rate(speed)}"
+                    + (f" · {format_eta(eta)}" if eta else "")
                 )
             else:
                 progress.setRange(0, 0)
-                status_label.setText(f"{received / 1e6:.1f} MB")
+                status_label.setText(
+                    f"{format_bytes(received)} · {format_rate(speed)}"
+                )
+
+        # 即使内核没有持续发 bytesChanged，也定时刷新速度/剩余时间。
+        poll_timer = QTimer(self.download_window)
+        poll_timer.setInterval(500)
+        poll_timer.timeout.connect(render_progress)
+        poll_timer.start()
+
+        def update_progress():
+            render_progress()
 
         def set_finished_ui(ok: bool, text: str, state: str):
             finished["value"] = True
+            poll_timer.stop()
             progress.setRange(0, 100)
             if ok:
                 progress.setValue(100)
@@ -2499,7 +2925,332 @@ class MainWindow(QMainWindow):
             self.download_list.setItemWidget(item, widget)
 
     def toggle_download_panel(self) -> None:
-        self.download_dock.setVisible(not self.download_dock.isVisible())
+        if self.download_window.isVisible():
+            self.download_window.hide()
+        else:
+            self.show_download_window()
+
+    # ------------------------- 安全标识 / 证书 ---------------------------
+
+    def update_security_indicator(self) -> None:
+        btn = getattr(self, "security_btn", None)
+        if btn is None:
+            return
+        view = self.current_view()
+        if view is None:
+            btn.hide()
+            return
+        qurl = view.url()
+        if self.is_ntp_url(qurl) or qurl.scheme() in (
+            "about", "file", "data",
+        ):
+            btn.hide()
+            return
+
+        cert_error = None
+        try:
+            cert_error = view.page().cert_error_description
+        except Exception:
+            pass
+        state = cert_mod.security_state(qurl, cert_error)
+        if state["level"] == "neutral":
+            btn.hide()
+            return
+
+        btn.show()
+        btn.setText(state["icon"])
+        btn.setProperty("level", state["level"])
+        btn.setToolTip(state["text"] + "（点击查看详情）")
+        try:
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        except Exception:
+            pass
+
+    def show_security_info(self) -> None:
+        view = self.current_view()
+        if view is None:
+            return
+        qurl = view.url()
+        scheme = qurl.scheme().lower()
+
+        if scheme in ("ftp", "ftps", "sftp"):
+            text = {
+                "ftp": "FTP 为明文协议，账号、密码与传输内容均未加密。",
+                "ftps": "FTPS 使用 TLS 加密控制与数据通道。",
+                "sftp": "SFTP 基于 SSH 加密传输。",
+            }.get(scheme, "")
+            QMessageBox.information(
+                self, "连接安全", f"{qurl.host()}\n\n{text}"
+            )
+            return
+
+        if scheme != "https":
+            QMessageBox.warning(
+                self, "连接不安全",
+                f"{qurl.host()} 使用明文 HTTP，数据可能被窃听或篡改。",
+            )
+            return
+
+        host = qurl.host()
+        port = qurl.port(443)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            info = cert_mod.fetch_cert_info(host, port)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"证书信息 - {host}")
+        dialog.resize(580, 440)
+        layout = QVBoxLayout(dialog)
+        text_edit = QTextEdit()
+        text_edit.setReadOnly(True)
+        text_edit.setHtml(cert_mod.cert_html(info, host))
+        layout.addWidget(text_edit)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Close
+        )
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    # --------------------- FTP / FTPS / SFTP ------------------------------
+
+    def _remote_theme(self) -> str:
+        mode = self.settings.value("theme", "跟随系统") or "跟随系统"
+        return "dark" if theme.resolve_dark(mode) else "light"
+
+    def _remote_key(self, qurl: QUrl, user: str = "") -> str:
+        user = user or qurl.userName()
+        return (f"{qurl.scheme()}://{user}@{qurl.host()}:"
+                f"{qurl.port(netprotocols.DEFAULT_PORTS.get(qurl.scheme(), 21))}")
+
+    def handle_remote_protocol(self, view: BrowserView, qurl: QUrl,
+                               password: str | None = None) -> None:
+        url_text = qurl.toString()
+        th = self._remote_theme()
+        try:
+            view.setHtml(
+                netprotocols.render_loading(url_text, th), qurl
+            )
+        except Exception:
+            pass
+
+        if password is None:
+            password = getattr(self, "_remote_passwords", {}).get(
+                self._remote_key(qurl)
+            )
+
+        bridge = RemoteTaskBridge(self)
+        self._remote_bridges.append(bridge)
+
+        def work():
+            try:
+                data = netprotocols.list_directory(url_text, password)
+                bridge.finished.emit(
+                    ("ok", data, url_text, password)
+                )
+            except netprotocols.AuthRequired as exc:
+                bridge.finished.emit(
+                    ("auth", str(exc), url_text, password)
+                )
+            except Exception as exc:  # noqa: BLE001 - 任何网络错误都展示
+                bridge.finished.emit(
+                    ("error", str(exc), url_text, password)
+                )
+
+        bridge.finished.connect(
+            lambda payload: self._on_remote_result(view, qurl, payload, bridge)
+        )
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_remote_result(self, view, qurl, payload, bridge) -> None:
+        kind, data, url_text, password = payload
+        try:
+            self._remote_bridges.remove(bridge)
+        except (ValueError, AttributeError):
+            pass
+        th = self._remote_theme()
+
+        if kind == "auth":
+            user, ok = QInputDialog.getText(
+                self, "登录远程服务器",
+                f"请输入 {qurl.host()} 的用户名：",
+                text=qurl.userName(),
+            )
+            if not ok:
+                view.setHtml(netprotocols.render_error(
+                    url_text, "已取消登录。", th, auth=True), qurl)
+                return
+            pw, ok = QInputDialog.getText(
+                self, "登录远程服务器", "密码：",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok:
+                view.setHtml(netprotocols.render_error(
+                    url_text, "已取消登录。", th, auth=True), qurl)
+                return
+            qurl.setUserName(user.strip())
+            self.handle_remote_protocol(view, qurl, pw)
+            return
+
+        if kind == "error":
+            view.setHtml(netprotocols.render_error(
+                url_text, str(data), th), qurl)
+            return
+
+        # 成功：缓存该主机凭据，方便进入子目录时复用（仅内存，不落盘）。
+        if password:
+            if not hasattr(self, "_remote_passwords"):
+                self._remote_passwords = {}
+            self._remote_passwords[self._remote_key(qurl)] = password
+
+        if isinstance(data, dict) and data.get("type") == "file":
+            self._download_remote_file(qurl, data, password)
+            view.setHtml(netprotocols.render_notice(
+                url_text, "开始下载文件",
+                "已在下载管理器中创建下载任务，可点击工具栏下载按钮查看进度。",
+                th,
+            ), qurl)
+            return
+
+        path = data.get("path", qurl.path()) if isinstance(data, dict) else "/"
+        entries = data.get("entries", []) if isinstance(data, dict) else []
+        view.setHtml(netprotocols.render_listing(
+            url_text, str(path), entries, th
+        ), qurl)
+
+    def _add_simple_download_row(self, name: str, target: Path,
+                                total: int | None = None) -> dict:
+        """远程协议下载使用的轻量进度行（无暂停/重试，支持完成后打开）。"""
+        item = QListWidgetItem()
+        row = QWidget()
+        row.setObjectName("downloadRow")
+        layout = QVBoxLayout(row)
+        layout.setContentsMargins(10, 8, 10, 8)
+
+        name_label = QLabel(name)
+        name_label.setToolTip(str(target))
+        status_label = QLabel("准备下载…")
+        status_label.setObjectName("secondaryLabel")
+        top = QHBoxLayout()
+        top.addWidget(name_label, 1)
+        top.addWidget(status_label)
+        layout.addLayout(top)
+
+        progress = QProgressBar()
+        if total:
+            progress.setRange(0, 100)
+        else:
+            progress.setRange(0, 0)
+        layout.addWidget(progress)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        open_btn = QPushButton("打开")
+        folder_btn = QPushButton("所在文件夹")
+        open_btn.setEnabled(False)
+        btn_row.addWidget(open_btn)
+        btn_row.addWidget(folder_btn)
+        layout.addLayout(btn_row)
+
+        def open_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+        def open_folder():
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(target.parent))
+            )
+
+        open_btn.clicked.connect(open_file)
+        folder_btn.clicked.connect(open_folder)
+
+        item.setSizeHint(row.sizeHint())
+        self.download_list.insertItem(0, item)
+        self.download_list.setItemWidget(item, row)
+        return {
+            "progress": progress, "status": status_label,
+            "open_btn": open_btn,
+        }
+
+    def _download_remote_file(self, qurl: QUrl, info: dict,
+                              password: str | None) -> None:
+        path = str(info.get("path") or qurl.path())
+        suggested = Path(path).name or "download"
+        download_dir = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation
+        ) or str(Path.home() / "Downloads")
+        default_target = unique_file_path(Path(download_dir), suggested)
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "保存文件", str(default_target)
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        controls = self._add_simple_download_row(
+            target.name, target, info.get("size")
+        )
+        self.show_download_window()
+
+        bridge = RemoteTaskBridge(self)
+
+        def on_progress(received: int, total: int) -> None:
+            progress = controls["progress"]
+            status = controls["status"]
+            if total and total > 0:
+                progress.setRange(0, 100)
+                progress.setValue(int(received * 100 / total))
+                status.setText(
+                    f"{format_bytes(received)} / {format_bytes(total)}"
+                )
+            else:
+                progress.setRange(0, 0)
+                status.setText(format_bytes(received))
+
+        def on_done(ok: bool, message: str) -> None:
+            controls["progress"].setRange(0, 100)
+            if ok:
+                controls["progress"].setValue(100)
+                controls["status"].setText("下载完成")
+                controls["open_btn"].setEnabled(True)
+                try:
+                    size = target.stat().st_size
+                    download_id = self._download_insert(
+                        qurl.toString(), target.name, str(target)
+                    )
+                    self._download_finish(
+                        download_id, "completed", size, size
+                    )
+                except Exception:
+                    pass
+            else:
+                controls["status"].setText(f"下载失败：{message}")
+
+        def dispatcher(payload):
+            if isinstance(payload, tuple) and payload and \
+                    payload[0] == "progress":
+                on_progress(payload[1], payload[2])
+            elif isinstance(payload, tuple) and payload and \
+                    payload[0] == "done":
+                on_done(payload[1], payload[2])
+
+        bridge.finished.connect(dispatcher)
+
+        def work():
+            try:
+                netprotocols.download_file(
+                    qurl.toString(), str(target), password,
+                    progress=lambda r, t: bridge.finished.emit(
+                        ("progress", r, t)
+                    ),
+                )
+                bridge.finished.emit(("done", True, ""))
+            except Exception as exc:  # noqa: BLE001
+                bridge.finished.emit(("done", False, str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ------------------------- DevTools / PDF ----------------------------
 
@@ -2606,6 +3357,41 @@ class MainWindow(QMainWindow):
         )
         root.addWidget(clear_exit_check)
 
+        root.addSpacing(8)
+        render_title = QLabel("<b>渲染与显示（排查文字裁切 / 地图闪烁）</b>")
+        root.addWidget(render_title)
+
+        software_render_check = QCheckBox(
+            "软件渲染兼容模式（关闭 GPU 合成与光栅化，需重启浏览器生效）"
+        )
+        software_render_check.setChecked(
+            self.settings.value("render/software_compat", False, type=bool)
+        )
+        root.addWidget(software_render_check)
+
+        dpi_row = QHBoxLayout()
+        dpi_row.addWidget(QLabel("高 DPI 缩放策略："))
+        dpi_combo = QComboBox()
+        current_policy = render_compat.normalize_policy(
+            self.settings.value("render/dpi_policy", "pass")
+        )
+        for key, label in render_compat.DPI_POLICY_LABELS.items():
+            dpi_combo.addItem(label, key)
+        for i in range(dpi_combo.count()):
+            if dpi_combo.itemData(i) == current_policy:
+                dpi_combo.setCurrentIndex(i)
+                break
+        dpi_row.addWidget(dpi_combo, 1)
+        root.addLayout(dpi_row)
+
+        render_hint = QLabel(
+            "若某些网页文字被裁切或快速拖动云图/地图时闪烁，可尝试："
+            "①切换上面的 DPI 策略；②勾选软件渲染兼容模式后重启。"
+        )
+        render_hint.setWordWrap(True)
+        render_hint.setObjectName("secondaryLabel")
+        root.addWidget(render_hint)
+
         password_btn = QPushButton("管理已保存的密码…")
         password_btn.clicked.connect(
             lambda: (dialog.accept(), self.show_password_manager())
@@ -2657,6 +3443,10 @@ class MainWindow(QMainWindow):
                                    rules_edit.toPlainText())
             self.settings.setValue("privacy/clear_on_exit",
                                    clear_exit_check.isChecked())
+            self.settings.setValue("render/software_compat",
+                                   software_render_check.isChecked())
+            self.settings.setValue("render/dpi_policy",
+                                   dpi_combo.currentData())
             apply_privacy_settings(self.interceptor, self.settings)
             self.apply_theme()
             self.refresh_all_ntp()
@@ -3037,6 +3827,8 @@ class MainWindow(QMainWindow):
             targets = (
                 tabs,
                 bar,
+                getattr(tabs, "header", None),
+                getattr(tabs, "stack", None),
                 tabs.cornerWidget(),
             )
             for widget in targets:
@@ -3202,6 +3994,15 @@ def prompt_restore_session(windows: list) -> bool:
 
 
 def main() -> int:
+    # 渲染/DPI 兼容参数必须在 QApplication 与 WebEngine 初始化之前设置。
+    pre_settings = QSettings(APP_NAME, APP_NAME)
+    dpi_policy = pre_settings.value("render/dpi_policy", "pass") or "pass"
+    render_compat.apply_dpi_policy(dpi_policy)
+    software_compat = pre_settings.value(
+        "render/software_compat", False, type=bool
+    )
+    render_compat.apply_chromium_flags(software_compat=software_compat)
+
     init_db()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
