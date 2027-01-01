@@ -175,18 +175,94 @@ def _effective_password(info: Dict[str, object],
     return str(info.get("password") or "")
 
 
-def _ftp_connect(info: Dict[str, object], password: Optional[str], tls: bool):
+def _fix_pasv_host(pasv_host: str, control_host: str) -> str:
+    """修正 PASV 应答中的不可达主机地址。
+
+    部分手机/家用 FTP 服务在 227 响应里返回 ``0.0.0.0`` 等通配地址，
+    客户端若直接连接会失败；此时回退到控制连接使用的主机。
+    """
+    if not pasv_host or pasv_host.strip() in ("0.0.0.0", "::", "[::]"):
+        return control_host
+    return pasv_host
+
+
+class _PasvHostMixin:
+    def makepasv(self):  # noqa: N802 (ftplib API)
+        host, port = super().makepasv()
+        return _fix_pasv_host(host, self.host), port
+
+
+def _ftp_classes():
+    import ftplib
+
+    class PlainFTP(_PasvHostMixin, ftplib.FTP):
+        pass
+
+    class TLSFTP(_PasvHostMixin, ftplib.FTP_TLS):
+        pass
+
+    return PlainFTP, TLSFTP
+
+
+def _is_data_channel_error(exc: BaseException) -> bool:
+    """判断是否为“登录成功但数据连接建立/传输失败”，可尝试主动模式。"""
+    if isinstance(exc, AuthRequired):
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionRefusedError,
+                        ConnectionResetError, ConnectionAbortedError,
+                        EOFError, BrokenPipeError, OSError)):
+        return True
+    text = str(exc)
+    # 425 Can't open data connection；426 Connection closed; transfer aborted
+    return "425" in text or "426" in text
+
+
+_DATA_HINT = (
+    "账号验证已通过，但无法建立目录/文件传输的数据连接。"
+    "请让手机上的 FTP 应用保持在前台、确认电脑与手机处于同一 Wi-Fi，"
+    "并关闭路由器/热点的“AP 隔离”；程序已尝试被动与主动两种模式，"
+    "可稍后点“重试”。"
+)
+
+_CONNECT_TIMEOUT_HINT = (
+    "连接超时：电脑已能访问该地址，但服务器在限定时间内没有完成响应。\n"
+    "请确认手机与电脑在同一 Wi-Fi、FTP 应用仍停留在前台且未被系统省电冻结；"
+    "若刚刚反复刷新，旧连接可能占满了服务器连接数，可在手机上关闭后重新打开 "
+    "FTP 服务，再点下方“重试”。"
+)
+
+
+def _classify_connect_error(exc: BaseException) -> Exception:
+    """把控制连接/登录阶段的异常转换为面向用户的中文错误。"""
+    text = str(exc)
+    low = text.lower()
+    if "530" in text or "auth" in low or "login incorrect" in low:
+        return AuthRequired(text)
+    if (isinstance(exc, TimeoutError) or "timed out" in low
+            or "timeout" in low):
+        return RemoteError(_CONNECT_TIMEOUT_HINT)
+    return RemoteError(text)
+
+
+def _ftp_connect(info: Dict[str, object], password: Optional[str],
+                 tls: bool, passive: bool = True):
     import ftplib
 
     host = str(info["host"])
     port = int(info["port"])
     user = str(info["username"]) or "anonymous"
     secret = _effective_password(info, password) or "anonymous@myriadic.local"
+    plain_cls, tls_cls = _ftp_classes()
+    ftp = None
     try:
-        cls = ftplib.FTP_TLS if tls else ftplib.FTP
+        cls = tls_cls if tls else plain_cls
         ftp = cls()
         ftp.connect(host, port, timeout=20)
         ftp.login(user, secret)
+        try:
+            ftp.set_pasv(passive)
+        except Exception:
+            pass
         if tls:
             # 显式 FTPS：登录后切换到受保护数据通道。
             try:
@@ -200,18 +276,67 @@ def _ftp_connect(info: Dict[str, object], password: Optional[str], tls: bool):
             pass
         return ftp
     except Exception as exc:  # ftplib 异常类型较多，统一归类
-        text = str(exc)
-        if "530" in text or "auth" in text.lower() or "login" in text.lower():
-            raise AuthRequired(text) from exc
-        raise RemoteError(text) from exc
+        if ftp is not None:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+        raise _classify_connect_error(exc) from exc
+
+
+def _run_ftp(info: Dict[str, object], password: Optional[str], tls: bool, op):
+    """执行一次 FTP 操作；数据通道失败时换主动模式重连重试。
+
+    控制连接/登录阶段失败（含超时、530）不做主动模式重试——主动/被动
+    只影响登录后的 LIST/RETR 数据连接，重试只会让用户多等一个超时周期。
+    """
+    try:
+        ftp = _ftp_connect(info, password, tls, passive=True)
+    except AuthRequired:
+        raise
+    except Exception:
+        raise
+
+    try:
+        result = op(ftp)
+        _quit_ftp(ftp)
+        return result
+    except AuthRequired:
+        _quit_ftp(ftp)
+        raise
+    except Exception as first_exc:  # noqa: BLE001
+        _quit_ftp(ftp)
+        if not _is_data_channel_error(first_exc):
+            raise
+        # 被动数据通道失败：重新建立控制连接并以主动模式再试一次。
+        ftp2 = None
+        try:
+            ftp2 = _ftp_connect(info, password, tls, passive=False)
+            result = op(ftp2)
+            _quit_ftp(ftp2)
+            return result
+        except Exception as second_exc:  # noqa: BLE001
+            if ftp2 is not None:
+                _quit_ftp(ftp2)
+            raise second_exc from first_exc
+
+
+def _quit_ftp(ftp) -> None:
+    try:
+        ftp.quit()
+    except Exception:
+        try:
+            ftp.close()
+        except Exception:
+            pass
 
 
 def _ftp_list(info, password, tls: bool) -> Dict[str, object]:
     import ftplib
 
     path = str(info["path"])
-    ftp = _ftp_connect(info, password, tls)
-    try:
+
+    def op(ftp):
         is_dir = True
         try:
             ftp.cwd(path)
@@ -235,26 +360,23 @@ def _ftp_list(info, password, tls: bool) -> Dict[str, object]:
                 entries.append(parsed)
         entries.sort(key=lambda e: (not e[1], e[0].lower()))
         return {"type": "dir", "path": path, "entries": entries}
+
+    try:
+        return _run_ftp(info, password, tls, op)
     except AuthRequired:
         raise
     except Exception as exc:
+        if _is_data_channel_error(exc):
+            raise RemoteError(f"{_DATA_HINT}\n服务器返回：{exc}") from exc
         raise RemoteError(str(exc)) from exc
-    finally:
-        try:
-            ftp.quit()
-        except Exception:
-            try:
-                ftp.close()
-            except Exception:
-                pass
 
 
 def _ftp_download(info, dest_path: str, password, tls: bool,
                   progress) -> str:
     path = str(info["path"])
-    ftp = _ftp_connect(info, password, tls)
-    total = -1
-    try:
+
+    def op(ftp):
+        total = -1
         try:
             total = ftp.size(path) or -1
         except Exception:
@@ -271,16 +393,13 @@ def _ftp_download(info, dest_path: str, password, tls: bool,
 
             ftp.retrbinary(f"RETR {path}", block, blocksize=65536)
         return dest_path
+
+    try:
+        return _run_ftp(info, password, tls, op)
     except Exception as exc:
+        if _is_data_channel_error(exc):
+            raise RemoteError(f"{_DATA_HINT}\n服务器返回：{exc}") from exc
         raise RemoteError(str(exc)) from exc
-    finally:
-        try:
-            ftp.quit()
-        except Exception:
-            try:
-                ftp.close()
-            except Exception:
-                pass
 
 
 def _sftp_transport(info, password):
@@ -457,34 +576,68 @@ def render_notice(url: str, title: str, message: str,
 
 
 def render_error(url: str, message: str, theme: str = "light",
-                 auth: bool = False) -> str:
+                 auth: bool = False, retry_href: Optional[str] = None) -> str:
     tip = ("需要登录或用户名/密码不正确。" if auth else
            "无法访问该地址，请检查主机、端口、协议与网络。")
+    message_html = _esc(message).replace("\n", "<br>")
+    retry_btn = (
+        f'<a class="btn" href="{_esc(retry_href, quote=True)}">重试</a>'
+        if retry_href else ""
+    )
     body = f"""
     <h1>远程连接失败</h1>
     <div class="sub">{_esc(url)}</div>
     <div class="card"><div class="state err">{_esc(tip)}</div>
-      <div class="state" style="padding-top:0">{_esc(message)}</div></div>
+      <div class="state" style="padding-top:0">{message_html}</div></div>
+    {retry_btn}
     """
     return _page_shell("连接失败", body, theme)
 
 
 def render_listing(url: str, path: str, entries: List[Entry],
-                   theme: str = "light") -> str:
+                   theme: str = "light", href_for=None) -> str:
+    """渲染目录列表。
+
+    ``href_for`` 可选：接收条目的**绝对远程 URL**（如
+    ``ftp://host/dir/file``），返回页面里实际使用的 href。界面层用它把
+    ftp/sftp 链接包装成 Chromium 一定能拦截的内部 http 路由；为 None 时
+    退回相对链接（便于离线测试与其它调用方）。
+    """
     info = split_remote(url)
     scheme_label = {"ftp": "FTP", "ftps": "FTPS（加密）",
                     "sftp": "SFTP（SSH）"}.get(info["scheme"], "远程")
     host_label = f"{info['host']}:{info['port']}"
 
+    # 当前目录的绝对基准 URL，用于拼接子项 / 上级目录。
+    parts = urllib.parse.urlsplit(url)
+    dir_path = path if str(path).endswith("/") else f"{path}/"
+    base_url = urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, dir_path, "", "")
+    )
+
+    def to_href(abs_remote: str, fallback: str) -> str:
+        if href_for is not None:
+            try:
+                wrapped = href_for(abs_remote)
+                if wrapped:
+                    return str(wrapped)
+            except Exception:
+                pass
+        return fallback
+
     rows = []
     if path != "/":
+        parent_abs = urllib.parse.urljoin(base_url, "../")
+        parent_href = to_href(parent_abs, "../")
         rows.append(
             '<tr><td class="name"><span class="icon">📁</span>'
-            '<a href="../">..（上级目录）</a></td>'
+            f'<a href="{_esc(parent_href, quote=True)}">..（上级目录）</a></td>'
             '<td class="size"></td><td class="date"></td></tr>'
         )
     for name, is_dir, size, date in entries:
-        href = urllib.parse.quote(name) + ("/" if is_dir else "")
+        rel = urllib.parse.quote(name) + ("/" if is_dir else "")
+        child_abs = urllib.parse.urljoin(base_url, rel)
+        href = to_href(child_abs, rel)
         icon = "📁" if is_dir else "📄"
         size_text = "—" if is_dir else human_size(size)
         rows.append(

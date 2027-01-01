@@ -74,7 +74,7 @@ except ImportError:  # pragma: no cover - 极旧版本兼容
 
 
 APP_NAME = "MyRiadic"
-APP_VERSION = "V0.3"
+APP_VERSION = "V0.3.1"
 APP_DEVELOPER = "Myriadic"
 # “关于”中展示的开发者联系邮箱
 CONTACT_EMAIL = "rylen.sun@outlook.com"
@@ -154,8 +154,13 @@ QTabBar::tab {
 }
 QTabBar::tab:selected { background: #ffffff; color: #1f2430; font-weight: 600; }
 QTabBar::tab:hover:!selected { background: #e0e6f1; }
-QTabBar::close-button { border-radius: 5px; padding: 2px; }
-QTabBar::close-button:hover { background: #d3dbea; }
+QPushButton#tabClose {
+    border: none; border-radius: 5px; background: transparent;
+    color: #8a93a6; font-size: 16px; font-weight: 700;
+    min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;
+    padding: 0; margin: 0 2px 0 4px;
+}
+QPushButton#tabClose:hover { background: #d3dbea; color: #1f2430; }
 
 QPushButton#securityBtn {
     font-size: 14px; padding: 4px 8px; border-radius: 8px;
@@ -487,7 +492,10 @@ class TabStack(QWidget):
         self.bar.setExpanding(False)
         self.bar.setUsesScrollButtons(True)
         self.bar.setMovable(True)
-        self.bar.setTabsClosable(True)
+        # 不使用 QTabBar 内置关闭按钮：仅用 QSS 设置 ::close-button 而不提供
+        # 图片时，部分 Qt 版本不会绘制叉号。改为每个标签放置可控的 ✕ 按钮。
+        self._closable = True
+        self.bar.setTabsClosable(False)
         header_layout.addWidget(self.bar, 1)
 
         self._corner = QWidget()
@@ -533,14 +541,46 @@ class TabStack(QWidget):
         return self.bar
 
     # -- 标签增删改查 ------------------------------------------------------
+    def _close_position(self):
+        pos = getattr(QTabBar, "ButtonPosition", None)
+        if pos is not None:
+            return pos.RightSide
+        return QTabBar.RightSide  # Qt5 兼容
+
+    def _make_close_button(self) -> QPushButton:
+        btn = QPushButton("×")
+        btn.setObjectName("tabClose")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setToolTip("关闭标签页")
+        btn.clicked.connect(self._on_close_button_clicked)
+        return btn
+
+    def _install_close_button(self, index: int) -> None:
+        btn = self._make_close_button()
+        self.bar.setTabButton(index, self._close_position(), btn)
+        btn.setVisible(self._closable)
+
+    def _on_close_button_clicked(self) -> None:
+        btn = self.sender()
+        if not isinstance(btn, QWidget):
+            return
+        pos = self._close_position()
+        for i in range(self.bar.count()):
+            if self.bar.tabButton(i, pos) is btn:
+                self.tabCloseRequested.emit(i)
+                return
+
     def addTab(self, widget, text: str) -> int:  # noqa: N802
         index = self.stack.addWidget(widget)
         self.bar.insertTab(index, text)
+        self._install_close_button(index)
         return index
 
     def insertTab(self, index: int, widget, text: str) -> int:  # noqa: N802
         self.stack.insertWidget(index, widget)
         self.bar.insertTab(index, text)
+        self._install_close_button(index)
         return index
 
     def removeTab(self, index: int) -> None:  # noqa: N802
@@ -583,7 +623,12 @@ class TabStack(QWidget):
         self.bar.setMovable(movable)
 
     def setTabsClosable(self, closable: bool) -> None:  # noqa: N802
-        self.bar.setTabsClosable(closable)
+        self._closable = bool(closable)
+        pos = self._close_position()
+        for i in range(self.bar.count()):
+            btn = self.bar.tabButton(i, pos)
+            if btn is not None:
+                btn.setVisible(self._closable)
 
     def setDocumentMode(self, _enabled: bool) -> None:  # noqa: N802
         self.bar.setDocumentMode(True)
@@ -710,9 +755,22 @@ class BrowserView(QWebEngineView):
     def __init__(self, window: "MainWindow"):
         super().__init__()
         self.win = window
+        # FTP/SFTP 虚拟目录页当前对应的真实 URL，供“刷新”重新发起请求；
+        # 普通网页为 None（走 Chromium 原生 reload）。
+        self.remote_reload_url: str | None = None
         # 所有标签共享同一个持久化 Profile（Cookie / 缓存 / 下载配置）
         page = BrowserPage(window.profile, self)
         self.setPage(page)
+
+        # PySide6 6.x 的 QWebEngineView 没有 isLoading()/loading 属性，
+        # 只能通过信号自行维护加载状态，供刷新按钮在“刷新/停止”间切换。
+        self._loading = False
+        self.loadStarted.connect(
+            lambda: setattr(self, "_loading", True)
+        )
+        self.loadFinished.connect(
+            lambda _ok: setattr(self, "_loading", False)
+        )
 
     def createWindow(self, _window_type):  # noqa: N802 (Qt API)
         # 新窗口请求的 URL 由 Qt 自动加载，这里不要预载新标签页
@@ -803,7 +861,7 @@ class BrowserView(QWebEngineView):
         # 4) 常规导航 / 页面操作
         add_action("后退", WA.Back)
         add_action("前进", WA.Forward)
-        add_action("重新加载", WA.Reload)
+        add_action("重新加载", callback=self.win.reload_or_stop)
         menu.addSeparator()
         add_action("将网页另存为…", WA.SavePage)
         add_action("查看网页源代码", WA.ViewSource)
@@ -1328,6 +1386,13 @@ class MainWindow(QMainWindow):
         bookmark_manager_action.triggered.connect(self.show_bookmark_manager)
         self.addAction(bookmark_manager_action)
 
+        # F5 已由“查看”菜单的持久动作绑定；这里补 Ctrl+R 别名，
+        # 并确保远程虚拟页刷新走 reload_or_stop 而不是 Chromium reload。
+        reload_shortcut_action = QAction("刷新（Ctrl+R）", self)
+        reload_shortcut_action.setShortcut(QKeySequence("Ctrl+R"))
+        reload_shortcut_action.triggered.connect(self.reload_or_stop)
+        self.addAction(reload_shortcut_action)
+
         # 注：Ctrl+Shift+T 只保留“文件”菜单上的唯一绑定；
         # 此处再注册一个同快捷键 QAction 会造成 ambiguous 而失效（BUG-002）。
 
@@ -1452,10 +1517,22 @@ class MainWindow(QMainWindow):
         path = url.path()
         query = QUrlQuery(url)
 
+        if path == "/remote":
+            # 远程目录页内的文件/文件夹链接被包装成内部路由，
+            # 因为 Chromium 不会把 ftp:// 链接当作普通导航交给拦截器。
+            target = query.queryItemValue("u")
+            if target and netprotocols.is_remote_url(target):
+                self.handle_remote_protocol(view, QUrl(target))
+            return
+
         if path == "/search":
             keyword = query.queryItemValue("q").strip()
             if keyword:
-                view.setUrl(self.resolve_input(keyword))
+                resolved = self.resolve_input(keyword)
+                if netprotocols.is_remote_url(resolved):
+                    self.handle_remote_protocol(view, resolved)
+                else:
+                    view.setUrl(resolved)
         elif path == "/engine":
             engine = query.queryItemValue("name")
             if engine in SEARCH_ENGINES:
@@ -1639,6 +1716,9 @@ class MainWindow(QMainWindow):
             self.tabs.setTabIcon(index, icon)
 
     def on_url_changed(self, view: BrowserView, qurl: QUrl) -> None:
+        # 真实导航离开远程虚拟页后，刷新交还给 Chromium 原生 reload。
+        if not netprotocols.is_remote_url(qurl):
+            view.remote_reload_url = None
         if view is self.current_view() and not self.url_bar.hasFocus():
             text = "" if self.is_ntp_url(qurl) else qurl.toString()
             self.url_bar.setText(text)
@@ -1719,7 +1799,13 @@ class MainWindow(QMainWindow):
         view = self.current_view()
         if view is None:
             view = self.create_tab()
-        view.setUrl(self.resolve_input(text))
+        qurl = self.resolve_input(text)
+        # Chromium 已移除 FTP，直接 setUrl(ftp://...) 会得到空白页且不触发
+        # 导航拦截；在进入 WebEngine 前改由 Python 协议层处理。
+        if netprotocols.is_remote_url(qurl):
+            self.handle_remote_protocol(view, qurl)
+            return
+        view.setUrl(qurl)
 
     def focus_address_bar(self) -> None:
         self.url_bar.setFocus()
@@ -1734,8 +1820,19 @@ class MainWindow(QMainWindow):
         view = self.current_view()
         if view is None:
             return
-        if view.isLoading():
-            view.stop()
+        # 注意：不能调用 view.isLoading()——当前 PySide6 的
+        # QWebEngineView 不提供该方法，会让所有刷新入口直接抛异常。
+        if getattr(view, "_loading", False):
+            try:
+                view.stop()
+            except Exception:
+                pass
+            return
+        remote_url = getattr(view, "remote_reload_url", None)
+        if remote_url and netprotocols.is_remote_url(remote_url):
+            # 远程目录是 setHtml 渲染的虚拟页，原生 reload 会去加载
+            # Chromium 不支持的 ftp:// URL 而变空白；改为重新请求目录。
+            self.handle_remote_protocol(view, QUrl(remote_url))
         else:
             view.reload()
 
@@ -3022,6 +3119,15 @@ class MainWindow(QMainWindow):
         mode = self.settings.value("theme", "跟随系统") or "跟随系统"
         return "dark" if theme.resolve_dark(mode) else "light"
 
+    def _remote_route_url(self, remote_url: str) -> str:
+        """把真实 ftp/sftp URL 包装成可被 WebEngine 拦截的内部 https 路由。"""
+        routed = QUrl(NTP_BASE_URL)
+        routed.setPath("/remote")
+        query = QUrlQuery()
+        query.addQueryItem("u", remote_url)
+        routed.setQuery(query)
+        return routed.toString()
+
     def _remote_key(self, qurl: QUrl, user: str = "") -> str:
         user = user or qurl.userName()
         return (f"{qurl.scheme()}://{user}@{qurl.host()}:"
@@ -3031,6 +3137,14 @@ class MainWindow(QMainWindow):
                                password: str | None = None) -> None:
         url_text = qurl.toString()
         th = self._remote_theme()
+        view.remote_reload_url = url_text
+        if view is self.current_view():
+            try:
+                self.url_bar.setText(url_text)
+                self.url_bar.setCursorPosition(0)
+                self.update_security_indicator()
+            except Exception:
+                pass
         try:
             view.setHtml(
                 netprotocols.render_loading(url_text, th), qurl
@@ -3097,8 +3211,9 @@ class MainWindow(QMainWindow):
             return
 
         if kind == "error":
+            retry_href = self._remote_route_url(url_text)
             view.setHtml(netprotocols.render_error(
-                url_text, str(data), th), qurl)
+                url_text, str(data), th, retry_href=retry_href), qurl)
             return
 
         # 成功：缓存该主机凭据，方便进入子目录时复用（仅内存，不落盘）。
@@ -3119,7 +3234,8 @@ class MainWindow(QMainWindow):
         path = data.get("path", qurl.path()) if isinstance(data, dict) else "/"
         entries = data.get("entries", []) if isinstance(data, dict) else []
         view.setHtml(netprotocols.render_listing(
-            url_text, str(path), entries, th
+            url_text, str(path), entries, th,
+            href_for=self._remote_route_url,
         ), qurl)
 
     def _add_simple_download_row(self, name: str, target: Path,

@@ -85,10 +85,24 @@ def fetch_cert_info(host: str, port: int = 443,
             info["errors"] = errors or ["服务器未返回证书"]
             return info
 
-        CN = QSslCertificate.SubjectInfo.CommonName
-        ORG = QSslCertificate.SubjectInfo.OrganizationName
+        subject_enum = QSslCertificate.SubjectInfo
+        CN = subject_enum.CommonName
+
+        def _enum(*names):
+            for name in names:
+                try:
+                    return getattr(subject_enum, name)
+                except AttributeError:
+                    continue
+            return None
+
+        # Qt6 中组织字段枚举名为 Organization；旧资料/部分绑定写作
+        # OrganizationName，做兼容，避免取不到枚举导致整张证书失败。
+        ORG = _enum("Organization", "OrganizationName")
         info["subject_cn"] = (_name_list(cert, CN) or [""])[0]
-        info["subject_o"] = (_name_list(cert, ORG) or [""])[0]
+        info["subject_o"] = (
+            (_name_list(cert, ORG) or [""])[0] if ORG is not None else ""
+        )
         info["issuer_cn"] = (
             _name_list(cert, QSslCertificate.SubjectInfo.CommonName) or [""]
         )[0]

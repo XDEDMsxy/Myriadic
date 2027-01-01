@@ -95,8 +95,13 @@ QTabBar::tab:selected {
     background: #262c3a; color: #f2f5fc; font-weight: 600;
 }
 QTabBar::tab:hover:!selected { background: #232937; color: #c6cfdf; }
-QTabBar::close-button { border-radius: 6px; }
-QTabBar::close-button:hover { background: #3a445c; }
+QPushButton#tabClose {
+    border: none; border-radius: 6px; background: transparent;
+    color: #8b97ad; font-size: 16px; font-weight: 700;
+    min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;
+    padding: 0; margin: 0 2px 0 4px;
+}
+QPushButton#tabClose:hover { background: #3a445c; color: #f2f5fc; }
 
 QPushButton#securityBtn[level="secure"] { color: #3fb950; }
 QPushButton#securityBtn[level="warning"] { color: #d29922; }

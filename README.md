@@ -1,6 +1,19 @@
 # MyRiadic Browser
 
-**版本：V0.3　|　开发者：Myriadic**
+**版本：V0.3.1　|　开发者：Myriadic**
+
+> V0.3.1 修复：
+> - **所有页面刷新无效**：PySide6 6.x 的 `QWebEngineView` 没有 `isLoading()`
+>   方法，刷新槽每次都抛 `AttributeError`，导致工具栏刷新按钮、`F5`、
+>   `Ctrl+R`、右键“重新加载”全部失效；改为用 `loadStarted/loadFinished`
+>   自维护加载状态。
+> - FTP/SFTP 目录页刷新不再重载不受支持的 `ftp://` 虚拟地址，而是重新进入
+>   内置协议层；FTP 数据通道增加 PASV `0.0.0.0` 修正与被动→主动模式回退，
+>   失败页给出中文原因和“重试”按钮。
+> - FTP/FTPS/SFTP 地址在地址栏与新标签页搜索框回车后空白无反应（在进入内核
+>   前由协议层处理，目录链接走内部路由）。
+> - 标签关闭 × 不显示（改为自绘关闭按钮）；站点证书全部获取失败（修正 Qt6
+>   组织字段枚举名）。
 
 一个用 Python 写的多标签桌面浏览器，基于 **PySide6 + Qt WebEngine**
 （Chromium 内核，与新版 Microsoft Edge 同属 Chromium 内核家族）。
@@ -143,7 +156,7 @@ pyinstaller --noconfirm --clean --windowed --name MyRiadic ^
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
    ```
 
-3. 产物：`installer\MyRiadic_V0.3_Setup.exe`
+3. 产物：`installer\MyRiadic_V0.3.1_Setup.exe`
    （含开始菜单、可选桌面快捷方式与卸载程序，发布者为 Myriadic）
 
 ## 源码结构
@@ -157,7 +170,7 @@ MyRiadic/
 ├── requirements.txt
 ├── make_icon.py           # 生成应用图标
 ├── make_chinese_isl.py    # 生成简体中文安装语言包
-├── version_info.txt       # exe 版本资源（V0.3 / Myriadic）
+├── version_info.txt       # exe 版本资源（V0.3.1 / Myriadic）
 ├── netprotocols.py        # FTP / FTPS / SFTP 目录与下载
 ├── certs.py               # 站点证书读取与安全状态
 ├── render_compat.py       # 高 DPI 与 Chromium 合成参数

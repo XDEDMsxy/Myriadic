@@ -355,22 +355,22 @@ for w in list(MainWindow.open_windows):
 wait_ms(500)
 
 # ---- 本轮：版本检查 / 关于邮箱 / 启动恢复询问 / 占位标签 / 单实例 ----------
-check("当前版本号为 V0.3", M.APP_VERSION == "V0.3", M.APP_VERSION)
+check("当前版本号为 V0.3.1", M.APP_VERSION == "V0.3.1", M.APP_VERSION)
 check(
-    "更新比较 v0.4.0 新于 V0.3",
+    "更新比较 v0.4.0 新于 V0.3.1",
     updates.is_newer("v0.4.0", M.APP_VERSION) is True,
 )
 check(
-    "更新比较 v0.3.1 新于 V0.3",
-    updates.is_newer("v0.3.1", M.APP_VERSION) is True,
+    "更新比较 v0.3.2 新于 V0.3.1",
+    updates.is_newer("v0.3.2", M.APP_VERSION) is True,
 )
 check(
-    "更新比较 v0.3.0 等同 V0.3",
-    updates.is_newer("v0.3.0", M.APP_VERSION) is False,
+    "更新比较 v0.3.1 等同 V0.3.1",
+    updates.is_newer("v0.3.1", M.APP_VERSION) is False,
 )
 check(
-    "更新比较 V0.3 不新于 v0.3.0",
-    updates.is_newer("V0.3", "v0.3.0") is False,
+    "更新比较 V0.3.1 不新于 v0.3.1",
+    updates.is_newer("V0.3.1", "v0.3.1") is False,
 )
 # 旧版本号归一化仍然成立（不依赖当前 APP_VERSION）
 check(
@@ -582,6 +582,21 @@ _ts.removeTab(0)
 check("TabStack 删除后索引对齐",
       _ts.count() == 1 and _ts.currentWidget() is _w2)
 
+from PySide6.QtWidgets import QPushButton  # noqa: E402
+_cpos = M.QTabBar.ButtonPosition.RightSide
+_cbtn = _ts.bar.tabButton(0, _cpos)
+check("标签使用自绘关闭按钮",
+      isinstance(_cbtn, QPushButton) and _cbtn.text() == "×"
+      and _cbtn.objectName() == "tabClose")
+_close_idx = []
+_ts.tabCloseRequested.connect(lambda i: _close_idx.append(i))
+_cbtn.click()
+check("点击标签关闭按钮发出关闭请求", 0 in _close_idx)
+
+from PySide6.QtNetwork import QSslCertificate  # noqa: E402
+check("Qt6 证书组织字段枚举名正确",
+      hasattr(QSslCertificate.SubjectInfo, "Organization"))
+
 # 浏览器视图使用自建中文右键菜单，且图片媒体类型枚举存在
 check("BrowserView 重写了 contextMenuEvent",
       "contextMenuEvent" in M.BrowserView.__dict__)
@@ -603,6 +618,119 @@ check("可弹出独立下载窗口", not v3.download_window.isHidden())
 v3.download_window.hide()
 check("ftp 地址不被当成搜索词",
       v3.resolve_input("ftp://host/dir/f.txt").scheme() == "ftp")
+
+# FTP 主入口：Chromium 对未知 ftp 协议不会触发 acceptNavigationRequest，
+# 必须在 setUrl 之前分流；目录链接则包装成内部 /remote 路由。
+from PySide6.QtCore import QUrl as _QUrl, QUrlQuery as _QUrlQuery  # noqa: E402
+import urllib.parse as _urlparse  # noqa: E402
+
+_route = v3._remote_route_url("ftp://host/dir/")
+_route_query = _QUrlQuery(_QUrl(_route))
+check("远程目录链接包装为内部 /remote 路由",
+      _route.startswith("https://myriadic.local/remote?u=")
+      and _QUrl(_route_query.queryItemValue("u")).host() == "host")
+
+_remote_calls = []
+v3.handle_remote_protocol = (
+    lambda view, qurl, pw=None: _remote_calls.append(qurl.toString())
+)
+_ftp_view = v3.current_view()
+if not isinstance(_ftp_view, M.BrowserView):
+    _ftp_view = v3.create_tab()
+_seturl_calls = []
+_orig_seturl = _ftp_view.setUrl
+_ftp_view.setUrl = lambda u: _seturl_calls.append(u.toString())
+try:
+    v3.navigate_to("ftp://192.168.0.105:21285")
+    check("地址栏 ftp 在 setUrl 前进入协议层",
+          bool(_remote_calls)
+          and _remote_calls[0].startswith("ftp://")
+          and not any(c.startswith("ftp:") for c in _seturl_calls),
+          str(_remote_calls))
+
+    _before = len(_remote_calls)
+    v3.handle_ntp_action(_ftp_view, _QUrl(_route))
+    check("/remote 内部路由分发到协议层",
+          len(_remote_calls) > _before and "dir" in _remote_calls[-1])
+finally:
+    _ftp_view.setUrl = _orig_seturl
+
+_wrapped_html = netprotocols.render_listing(
+    "ftp://host/", "/", [_dir_entry],
+    href_for=lambda u: "https://myriadic.local/remote?u="
+                       + _urlparse.quote(u, safe=""),
+)
+check("render_listing 支持包装目录链接",
+      "/remote?u=" in _wrapped_html and "folder" in _wrapped_html)
+
+# 远程虚拟页刷新不能走 Chromium 原生 reload（会重载不支持的
+# ftp:// 而空白），必须重新进入协议层；普通网页仍用原生 reload。
+v3.current_view = lambda: _ftp_view
+# 绝不能再给视图打 isLoading 补丁：真实 QWebEngineView 没有该方法，
+# 正是它导致所有刷新入口抛 AttributeError（V0.3.1 刷新失效）。
+_ftp_view._loading = False
+_native_reload = []
+_ftp_view.reload = lambda: _native_reload.append(1)
+_remote_calls.clear()
+_ftp_view.remote_reload_url = "ftp://192.168.0.105:21285/"
+v3.reload_or_stop()
+check("远程目录刷新重新走协议层而非原生 reload",
+      bool(_remote_calls)
+      and _remote_calls[-1].startswith("ftp://192.168.0.105")
+      and not _native_reload,
+      str(_remote_calls))
+
+_remote_calls.clear()
+_ftp_view.remote_reload_url = None
+v3.reload_or_stop()
+check("普通页面刷新仍调用 Chromium 原生 reload",
+      bool(_native_reload) and not _remote_calls)
+import ast as _ast  # noqa: E402
+import textwrap as _textwrap  # noqa: E402
+_reload_tree = _ast.parse(
+    _textwrap.dedent(inspect.getsource(MainWindow.reload_or_stop))
+)
+_calls_is_loading = any(
+    isinstance(n, _ast.Call)
+    and isinstance(n.func, _ast.Attribute)
+    and n.func.attr == "isLoading"
+    for n in _ast.walk(_reload_tree)
+)
+check("刷新槽不再调用不存在的 QWebEngineView.isLoading",
+      not _calls_is_loading)
+check("BrowserView 自维护 _loading 加载标志",
+      hasattr(_ftp_view, "_loading"))
+
+check("PASV 返回 0.0.0.0 时回退到控制连接主机",
+      netprotocols._fix_pasv_host("0.0.0.0", "192.168.0.105")
+      == "192.168.0.105")
+check("PASV 返回正常主机时保持不变",
+      netprotocols._fix_pasv_host("10.0.0.9", "192.168.0.105") == "10.0.0.9")
+check("425 数据通道错误允许主动模式回退",
+      netprotocols._is_data_channel_error(
+          netprotocols.RemoteError("425 Can't open data connection")))
+check("530 认证错误不触发主动模式回退",
+      not netprotocols._is_data_channel_error(
+          netprotocols.AuthRequired("530 Login incorrect")))
+_err_html = netprotocols.render_error(
+    "ftp://h/", "425 fail",
+    retry_href="https://myriadic.local/remote?u=ftp%3A%2F%2Fh%2F")
+check("远程错误页提供重试入口",
+      "重试" in _err_html and "/remote?u=" in _err_html)
+_to_err = netprotocols._classify_connect_error(TimeoutError("timed out"))
+check("连接超时给出可操作中文提示",
+      type(_to_err) is netprotocols.RemoteError
+      and "FTP 应用" in str(_to_err))
+_auth_err = netprotocols._classify_connect_error(
+    Exception("530 Login incorrect"))
+check("530 归类为需要登录",
+      isinstance(_auth_err, netprotocols.AuthRequired))
+_refused_err = netprotocols._classify_connect_error(
+    ConnectionRefusedError("[WinError 10061] 拒绝连接"))
+check("连接拒绝保留原始信息且不误判为鉴权",
+      type(_refused_err) is netprotocols.RemoteError
+      and "10061" in str(_refused_err))
+
 wait_ready(v3, 10000)
 wait_ms(400)
 check("新标签页不显示安全按钮", v3.security_btn.isHidden())

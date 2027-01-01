@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 
 echo ============================================
-echo   MyRiadic V0.3 build script
+echo   MyRiadic V0.3.1 build script
 echo ============================================
 
 echo [1/3] 安装/检查依赖...
